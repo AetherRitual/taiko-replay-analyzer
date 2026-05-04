@@ -103,7 +103,7 @@ class NoteRecord:
 # ---------------------------------------------------------------------------
 
 # Reuse the beat-snap implementation from pattern_analysis — it is correct.
-from pattern_analysis import _beat_snap  # noqa: E402
+from pattern_analysis import _beat_snap, _gap_divisor  # noqa: E402
 
 _SNAP_LABEL: dict[int, str] = {
     1: "1/1", 2: "1/2", 3: "1/3", 4: "1/4", 6: "1/6", 8: "1/8",
@@ -127,15 +127,33 @@ def density_bucket(divisor: int) -> DensityBucket:
     return DensityBucket.FAST
 
 
-def _snapping_for_note(note_time: float, beatmap: "BeatmapInfo") -> int:
-    """Return the snapping divisor for a note using its active timing point."""
+def _snapping_for_note(
+    note_time: float,
+    beatmap: "BeatmapInfo",
+    prev_gap_ms: float | None = None,
+    next_gap_ms: float | None = None,
+) -> int:
+    """
+    Return the snapping divisor for a note per §3.2.
+
+    The snapping is the finest subdivision implied by either the note's beat-phase
+    or the gap to an adjacent note. Gap context is included unconditionally: for
+    large gaps _gap_divisor returns 1, which never overrides a meaningful phase snap.
+    """
     tp = beatmap.timing_point_at(note_time)
     if tp is not None:
-        return _beat_snap(note_time, tp.time, tp.beat_len)
-    # No timing point found — fall back to quarter-note assumption
-    raw_bpm = beatmap.bpm_at(note_time)
-    beat_len = 60000.0 / raw_bpm if raw_bpm > 0 else 500.0
-    return _beat_snap(note_time, 0.0, beat_len)
+        beat_len   = tp.beat_len
+        phase_snap = _beat_snap(note_time, tp.time, beat_len)
+    else:
+        raw_bpm    = beatmap.bpm_at(note_time)
+        beat_len   = 60000.0 / raw_bpm if raw_bpm > 0 else 500.0
+        phase_snap = _beat_snap(note_time, 0.0, beat_len)
+
+    snaps = [phase_snap]
+    for gap in (prev_gap_ms, next_gap_ms):
+        if gap is not None:
+            snaps.append(_gap_divisor(gap, beat_len))
+    return max(snaps)
 
 
 # ---------------------------------------------------------------------------
@@ -283,8 +301,12 @@ def read_patterns(
         note     = nr.note
         key_mask = nr.key_used   # 0 for miss
 
-        # Snapping — use note chart time (not hit time) per §3.2
-        snap   = _snapping_for_note(note.time, beatmap)
+        # Snapping — use note chart time (not hit time) per §3.2.
+        # Pass gap to adjacent notes so downbeat notes in streams are not
+        # mis-labelled as 1/1 slow when their neighbour gap implies 1/4 main.
+        prev_gap = note_times[idx] - note_times[idx - 1] if idx > 0 else None
+        next_gap = note_times[idx + 1] - note_times[idx] if idx < len(note_times) - 1 else None
+        snap   = _snapping_for_note(note.time, beatmap, prev_gap, next_gap)
         bucket = density_bucket(snap)
 
         # Finger / hand / double

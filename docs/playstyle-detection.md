@@ -31,7 +31,7 @@ Keeping them separate matters because the pattern layer is reusable (per-BPM sta
 | **Hand** | Which physical hand pressed a key. M2+M1 = left, K1+K2 = right, regardless of layout. |
 | **Finger** | A specific key (M2 / M1 / K1 / K2). Distinct from hand. |
 | **Layout** | The player's key-to-color mapping: KDDK, DDKK, or KKDD. Profile-level property. |
-| **Snapping** | The beat subdivision a note lands on (1/2, 1/4, 1/6, etc.), computed from the active timing point. |
+| **Snapping** | The rhythmic subdivision the player perceives a note as. For isolated notes this is the beat-phase position relative to the active timing point. When a neighbouring note is close enough to imply a finer subdivision, that finer subdivision applies — a note on the downbeat of a 1/4 stream is perceived as a 1/4 note, not a 1/1 note. |
 | **Density bucket** | Coarse grouping of snappings: **slow** (1/1, 1/2), **main** (1/3, 1/4), **fast** (1/6, 1/8 and finer). |
 | **Stream** | A maximal run of notes with no gap exceeding `beat_length/4 + 5ms` at local BPM. Minimum length 3. |
 | **Main hand** | The player's preferred starting hand for patterns. Universal trait — every player has one, even strict alters. |
@@ -126,6 +126,10 @@ The note record is the atomic unit. Everything downstream operates on the note r
 | **slow** | 1/1, 1/2 | Singletap-typical territory |
 | **main** | 1/3, 1/4 | Where most playstyle judgement happens |
 | **fast** | 1/6, 1/8, 1/12, 1/16 | Bursts; often embedded inside 1/4 streams as triplets/quads |
+
+Snapping represents the rhythmic subdivision the player *perceives* each note as — not purely where the note falls on the beat grid. Beat-phase alone is unreliable: a note landing exactly on the downbeat could be the start of the next bar or the last note of a 1/4 stream, and a player perceives those very differently.
+
+The rule: a note's snapping is determined by the finest subdivision implied by either (a) its phase relative to the active timing point, or (b) the gap to an adjacent note. Isolated notes have no close neighbours, so beat-phase dominates. Notes with a close neighbour inherit the subdivision implied by that gap when it is finer than the beat-phase snap.
 
 Density is **per-note**, not per-stream. A 1/4 stream can contain 1/6 triplets — those triplet notes are tagged `fast` while surrounding notes are `main`. No smoothing, no per-stream majority vote.
 
