@@ -172,6 +172,125 @@ def _load_replay_full(screen, osr_path: Path, songs_folder: Path):
 # Profile command handlers (no pygame needed)
 # ---------------------------------------------------------------------------
 
+def _cmd_dump_patterns(args) -> None:
+    """
+    Dump pattern-layer NoteRecords for a replay to stdout. No pygame needed.
+
+    Usage:
+        python main.py --dump-patterns replay.osr --osu map.osu [--layout KDDK]
+        python main.py --dump-patterns replay.osr [--songs /path] [--layout KDDK]
+    """
+    from osr_parser import parse_osr
+    from osu_parser import parse_osu, find_beatmap_by_md5, detect_songs_folder, detect_lazer_folder
+    from pattern_reader import read_patterns, infer_layout, Layout, DensityBucket
+    import math
+
+    osr_path = Path(args.dump_patterns)
+    if not osr_path.exists():
+        print(f"Error: replay not found: {osr_path}", file=sys.stderr)
+        sys.exit(1)
+
+    replay = parse_osr(str(osr_path))
+    print(f"Replay:  {replay.player_name}  {replay.mod_string}")
+
+    # --- Locate beatmap ---
+    if args.osu:
+        osu_path = Path(args.osu)
+        if not osu_path.exists():
+            print(f"Error: beatmap not found: {osu_path}", file=sys.stderr)
+            sys.exit(1)
+        beatmap = parse_osu(osu_path)
+    else:
+        songs_folder = (
+            Path(args.songs) if args.songs
+            else cfg.get_songs_folder() or detect_songs_folder() or detect_lazer_folder()
+        )
+        if not songs_folder or not songs_folder.exists():
+            print("Error: beatmap not found. Provide --osu or --songs.", file=sys.stderr)
+            sys.exit(1)
+        print(f"Searching for beatmap in {songs_folder} ...")
+        osu_path = find_beatmap_by_md5(songs_folder, replay.beatmap_md5)
+        if not osu_path:
+            print(f"Error: beatmap MD5 {replay.beatmap_md5} not found.", file=sys.stderr)
+            sys.exit(1)
+        beatmap = parse_osu(osu_path)
+
+    print(f"Beatmap: {beatmap.artist} - {beatmap.title} [{beatmap.version}]")
+
+    # --- Layout ---
+    layout_str = (args.layout or "KDDK").upper()
+    try:
+        layout = Layout(layout_str)
+    except ValueError:
+        print(f"Error: unknown layout '{layout_str}'. Use KDDK, DDKK, or KKDD.", file=sys.stderr)
+        sys.exit(1)
+
+    # --- Run pipeline ---
+    records = read_patterns(replay, beatmap, layout)
+    inferred = infer_layout(records)
+    print(f"Layout:  {layout.value} (inferred: {inferred.value})")
+    print(f"Notes:   {len(records)}")
+    in_stream = sum(1 for r in records if r.in_stream)
+    n_streams = len({r.stream_id for r in records if r.stream_id is not None})
+    print(f"Streams: {n_streams}  ({in_stream} notes in-stream)")
+    print()
+
+    # --- Table header ---
+    col_w = {
+        "idx":    5, "time":  8, "color":  4, "big":  3,
+        "snap":   5, "bucket": 5, "qual":   5, "offset": 7,
+        "finger": 7, "hand":   4, "stream": 18,
+    }
+
+    def _row(*cells):
+        keys = list(col_w)
+        return "  ".join(str(c).ljust(col_w[k]) for k, c in zip(keys, cells))
+
+    header = _row(
+        "idx", "time", "col", "big", "snap", "bkt",
+        "qual", "offset", "finger", "hand", "stream",
+    )
+    print(header)
+    print("-" * len(header))
+
+    bucket_abbrev = {
+        DensityBucket.SLOW: "slow",
+        DensityBucket.MAIN: "main",
+        DensityBucket.FAST: "fast",
+    }
+
+    for i, r in enumerate(records):
+        offset_str = f"{r.offset_ms:+.1f}" if not math.isnan(r.offset_ms) else "miss"
+        finger_str = (
+            "+".join(f.value for f in sorted(r.fingers_pressed, key=lambda f: f.value))
+            if r.fingers_pressed else "-"
+        )
+        hand_str   = r.hand.value if r.hand else "-"
+
+        if r.in_stream:
+            stream_str = (
+                f"s{r.stream_id}[{r.stream_position}]"
+                + ("^" if r.is_first_in_stream else "")
+                + ("$" if r.is_last_in_stream else "")
+            )
+        else:
+            stream_str = ""
+
+        print(_row(
+            i,
+            r.time_ms,
+            r.color[:3],
+            "Y" if r.is_big else "n",
+            f"1/{r.snapping}",
+            bucket_abbrev[r.density_bucket],
+            r.hit_quality,
+            offset_str,
+            finger_str,
+            hand_str,
+            stream_str,
+        ))
+
+
 def _cmd_create_profile(args) -> None:
     from profile import ProfileManager
     pm   = ProfileManager()
@@ -243,6 +362,10 @@ def main():
                         help="Delete a player profile by name or alias")
     parser.add_argument("--portable", action="store_true",
                         help="Portable mode: analyze replay without a Songs folder")
+    parser.add_argument("--dump-patterns", metavar="REPLAY.OSR",
+                        help="Dump pattern-layer NoteRecords to stdout (no display needed)")
+    parser.add_argument("--osu", metavar="MAP.OSU",
+                        help="Explicit .osu path for --dump-patterns (bypasses MD5 search)")
     args = parser.parse_args()
 
     # --- Create-profile mode (no pygame needed) ---
@@ -253,6 +376,11 @@ def main():
     # --- Delete-profile mode (no pygame needed) ---
     if args.delete_profile:
         _cmd_delete_profile(args)
+        return
+
+    # --- Dump-patterns mode (no pygame needed) ---
+    if args.dump_patterns:
+        _cmd_dump_patterns(args)
         return
 
     # Keep config.txt profile list up to date
