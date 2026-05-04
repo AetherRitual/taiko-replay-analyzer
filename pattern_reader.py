@@ -208,10 +208,9 @@ def resolve_hand(fingers: frozenset[Finger]) -> Hand | None:
     Derive hand from the set of fingers pressed.
 
     - Empty set (miss) → None
-    - Single finger on left  → Hand.L
-    - Single finger on right → Hand.R
-    - Any two-finger combination → Hand.LR (was_hit_double covers same-color pairs;
-      mixed-color simultaneous presses are treated the same way)
+    - Fingers only on left side → Hand.L
+    - Fingers only on right side → Hand.R
+    - Fingers on both sides → Hand.LR
     """
     if not fingers:
         return None
@@ -222,3 +221,170 @@ def resolve_hand(fingers: frozenset[Finger]) -> Hand | None:
     if left:
         return Hand.L
     return Hand.R
+
+
+# ---------------------------------------------------------------------------
+# was_hit_double detection
+# ---------------------------------------------------------------------------
+
+# Same-color key pairs per the osr format's KDDK-anchored definitions.
+# [PENDING §1a] Two-frame near-simultaneous presses (within 30ms) are not
+# detected here — only single-frame simultaneous presses (both bits set in
+# one event's new_keys). Covers the vast majority of big-note hits in practice.
+_DON_DOUBLE_MASK = KEY_M1 | KEY_K1   # both Don keys in one event
+_KAT_DOUBLE_MASK = KEY_M2 | KEY_K2   # both Kat keys in one event
+
+
+def _was_hit_double(note_kind: str, key_mask: int) -> bool:
+    if note_kind == "don":
+        return (key_mask & _DON_DOUBLE_MASK) == _DON_DOUBLE_MASK
+    if note_kind == "kat":
+        return (key_mask & _KAT_DOUBLE_MASK) == _KAT_DOUBLE_MASK
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Full pipeline — read_patterns()
+# ---------------------------------------------------------------------------
+
+from osu_parser import NOTE_DON, NOTE_KAT  # noqa: E402
+from analyzer import _match_hits_to_notes, _filter_gameplay_hits, HIT_MISS  # noqa: E402
+
+
+def read_patterns(
+    replay: "OsrReplay",
+    beatmap: "BeatmapInfo",
+    layout: Layout,
+) -> list[NoteRecord]:
+    """
+    Turn (replay, beatmap, layout) into a NoteRecord per scoreable note — §3.
+
+    Steps:
+      1. Match hit events to notes via the existing (correct) matcher in analyzer.
+      2. For each note: compute snapping, density bucket, finger/hand, stream membership.
+      3. Return the record list in note order (same order as beatmap hit objects).
+    """
+    events  = _filter_gameplay_hits(replay.hit_events)
+    results = _match_hits_to_notes(events, beatmap, replay.mods)
+
+    # --- Stream segmentation ---
+    note_times = [r.note.time for r in results]
+    raw_streams = segment_streams(note_times, beatmap)
+
+    # Build index: note_index → (stream_id, position_within_stream)
+    stream_map: dict[int, tuple[int, int]] = {}
+    for sid, stream in enumerate(raw_streams):
+        for pos, note_idx in enumerate(stream):
+            stream_map[note_idx] = (sid, pos)
+
+    # --- Build NoteRecords ---
+    records: list[NoteRecord] = []
+    for idx, nr in enumerate(results):
+        note     = nr.note
+        key_mask = nr.key_used   # 0 for miss
+
+        # Snapping — use note chart time (not hit time) per §3.2
+        snap   = _snapping_for_note(note.time, beatmap)
+        bucket = density_bucket(snap)
+
+        # Finger / hand / double
+        fps    = resolve_fingers(key_mask)
+        double = _was_hit_double(note.kind, key_mask)
+        hand   = resolve_hand(fps) if fps else None
+
+        # convenience alias: None on miss and on double-hit
+        finger_alias: Finger | None = None
+        if len(fps) == 1:
+            finger_alias = next(iter(fps))
+
+        # Stream membership
+        if idx in stream_map:
+            sid, pos    = stream_map[idx]
+            stream_len  = len(raw_streams[sid])
+            in_stream   = True
+            stream_id   = sid
+            stream_pos  = pos
+            is_first    = (pos == 0)
+            is_last     = (pos == stream_len - 1)
+        else:
+            in_stream   = False
+            stream_id   = None
+            stream_pos  = 0
+            is_first    = False
+            is_last     = False
+
+        records.append(NoteRecord(
+            time_ms          = note.time,
+            color            = note.kind,
+            is_big           = note.is_big,
+            snapping         = snap,
+            density_bucket   = bucket,
+            hit_quality      = nr.result,
+            offset_ms        = nr.offset,
+            was_hit_double   = double,
+            fingers_pressed  = fps,
+            finger           = finger_alias,
+            hand             = hand,
+            in_stream        = in_stream,
+            stream_id        = stream_id,
+            stream_position  = stream_pos,
+            is_first_in_stream = is_first,
+            is_last_in_stream  = is_last,
+        ))
+
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Layout inference — §3.5
+# ---------------------------------------------------------------------------
+
+# Confidence threshold for hand-color dominance.
+# If one hand hits a given color > this fraction of the time, that's conclusive.
+# [PENDING §3.5] This is a starting guess; needs validation against labeled replays.
+_LAYOUT_CONFIDENCE = 0.80
+
+
+def infer_layout(records: list[NoteRecord]) -> Layout:
+    """
+    Infer player layout from finger-color pairings on confidently-classified hits.
+
+    Strategy:
+      - Count Don and Kat hits per hand (L vs R).
+      - DDKK: left hand dominates Don hits AND right hand dominates Kat hits.
+      - KKDD: right hand dominates Don hits AND left hand dominates Kat hits.
+      - Otherwise → KDDK (default, with warning if data is insufficient).
+
+    Returns KDDK as fallback when data is inconclusive.
+    """
+    don_l = don_r = kat_l = kat_r = 0
+    for rec in records:
+        if rec.hand in (None, Hand.LR):
+            continue  # skip misses and double-hits [PENDING §1a]
+        if rec.color == NOTE_DON:
+            if rec.hand == Hand.L:
+                don_l += 1
+            else:
+                don_r += 1
+        else:  # kat
+            if rec.hand == Hand.L:
+                kat_l += 1
+            else:
+                kat_r += 1
+
+    don_total = don_l + don_r
+    kat_total = kat_l + kat_r
+
+    if don_total < 20 or kat_total < 20:
+        return Layout.KDDK  # insufficient data
+
+    don_l_frac = don_l / don_total
+    kat_r_frac = kat_r / kat_total
+    don_r_frac = don_r / don_total
+    kat_l_frac = kat_l / kat_total
+
+    if don_l_frac >= _LAYOUT_CONFIDENCE and kat_r_frac >= _LAYOUT_CONFIDENCE:
+        return Layout.DDKK
+    if don_r_frac >= _LAYOUT_CONFIDENCE and kat_l_frac >= _LAYOUT_CONFIDENCE:
+        return Layout.KKDD
+    return Layout.KDDK
