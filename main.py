@@ -217,8 +217,13 @@ def _cmd_dump_patterns(args) -> None:
 
     print(f"Beatmap: {beatmap.artist} - {beatmap.title} [{beatmap.version}]")
 
-    # --- Layout ---
-    layout_str = (args.layout or "KDDK").upper()
+    # --- Layout (required — inference is broken for non-KDDK players, see §3.5) ---
+    if not args.layout:
+        print("Error: --layout is required with --dump-patterns.", file=sys.stderr)
+        print("  Layout inference is unreliable for non-KDDK players (see §3.5).", file=sys.stderr)
+        print("  Pass --layout KDDK, --layout DDKK, or --layout KKDD explicitly.", file=sys.stderr)
+        sys.exit(1)
+    layout_str = args.layout.upper()
     try:
         layout = Layout(layout_str)
     except ValueError:
@@ -227,8 +232,7 @@ def _cmd_dump_patterns(args) -> None:
 
     # --- Run pipeline ---
     records = read_patterns(replay, beatmap, layout)
-    inferred = infer_layout(records)
-    print(f"Layout:  {layout.value} (inferred: {inferred.value})")
+    print(f"Layout:  {layout.value} (declared)")
     print(f"Notes:   {len(records)}")
     in_stream = sum(1 for r in records if r.in_stream)
     n_streams = len({r.stream_id for r in records if r.stream_id is not None})
@@ -356,8 +360,10 @@ def main():
                         help="Create a player profile (no replay needed)")
     parser.add_argument("--aliases", metavar="ALIAS1,ALIAS2,...",
                         help="Comma-separated aliases for --create-profile")
-    parser.add_argument("--layout", default="KDDK",
-                        help="Player layout for --create-profile: KDDK (default), DDKK, or KKDD")
+    parser.add_argument("--layout", default=None,
+                        help="Player layout: KDDK, DDKK, or KKDD. "
+                             "Required with --dump-patterns (inference is broken — see §3.5). "
+                             "Defaults to KDDK for --create-profile.")
     parser.add_argument("--delete-profile", metavar="NAME",
                         help="Delete a player profile by name or alias")
     parser.add_argument("--portable", action="store_true",

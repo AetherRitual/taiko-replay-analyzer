@@ -153,9 +153,13 @@ Layout maps physical key → color. The player's hand is determined purely by ph
 
 When `was_hit_double = true`, `hand = LR`.
 
-### §3.5 Layout inference
+### §3.5 Layout inference — [DEFERRED to Phase 2]
 
-If a profile has no declared layout, infer from confidently-classified hits in the replay by examining finger-color pairings. Specifics: TBD — pattern reader exposes an `infer_layout(records)` helper that profile creation calls when needed. Default to KDDK with a warning if inference is inconclusive.
+The Phase 1 implementation of `infer_layout()` (hand-color dominance on all hits) is **broken for non-KDDK singletap-style players**. A player who singletaps slow sections with one finger per color produces a finger-color signal identical to KDDK regardless of their true layout. Real discrimination requires stream-based finger-usage data, which the pattern layer now provides but the classifier (§4) has not yet consumed.
+
+**Phase 1 behaviour:** `infer_layout()` exists in the API but must not be relied upon. The `--dump-patterns` CLI requires `--layout` to be passed explicitly; inference is not used. Callers that cannot provide a layout should pass `Layout.KDDK` and note that hand assignments may be wrong.
+
+**Phase 2 plan:** Rebuild `infer_layout()` using per-color finger-usage *within streams only*. In a stream, a DDKK player's Don hits will be exclusively left-hand (M1 or M2), while a KDDK player's Don hits will alternate between M1 (left) and K1 (right). This signal is unambiguous even for players who singletap slow notes. Until Phase 2 is complete, layout must be declared by the user at profile creation.
 
 ### §3.6 What the pattern layer does NOT do
 

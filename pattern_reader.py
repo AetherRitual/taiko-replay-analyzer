@@ -369,15 +369,17 @@ _LAYOUT_CONFIDENCE = 0.80
 
 def infer_layout(records: list[NoteRecord]) -> Layout:
     """
-    Infer player layout from finger-color pairings on confidently-classified hits.
+    [BROKEN — see Phase 2 and §3.5 of docs/playstyle-detection.md]
 
-    Strategy:
-      - Count Don and Kat hits per hand (L vs R).
-      - DDKK: left hand dominates Don hits AND right hand dominates Kat hits.
-      - KKDD: right hand dominates Don hits AND left hand dominates Kat hits.
-      - Otherwise → KDDK (default, with warning if data is insufficient).
+    This implementation uses hand-color dominance across all hits. It fails for
+    non-KDDK players who singletap slow sections with one finger per color: their
+    signal is identical to KDDK regardless of true layout.
 
-    Returns KDDK as fallback when data is inconclusive.
+    Phase 2 will replace this with stream-only finger-usage analysis, where DDKK
+    vs KDDK is unambiguous (DDKK Don hits stay on one hand even in streams).
+
+    Do NOT use the return value for hand-assignment decisions until Phase 2.
+    The --dump-patterns CLI requires --layout to be passed explicitly.
     """
     don_l = don_r = kat_l = kat_r = 0
     for rec in records:
