@@ -96,3 +96,43 @@ class NoteRecord:
     stream_position: int    # 0-indexed within stream; 0 when not in stream
     is_first_in_stream: bool
     is_last_in_stream: bool
+
+
+# ---------------------------------------------------------------------------
+# Snapping + density bucketing — §3.2
+# ---------------------------------------------------------------------------
+
+# Reuse the beat-snap implementation from pattern_analysis — it is correct.
+from pattern_analysis import _beat_snap  # noqa: E402
+
+_SNAP_LABEL: dict[int, str] = {
+    1: "1/1", 2: "1/2", 3: "1/3", 4: "1/4", 6: "1/6", 8: "1/8",
+}
+
+_SLOW_DIVISORS = frozenset({1, 2})
+_MAIN_DIVISORS = frozenset({3, 4})
+# 6, 8, and anything finer → fast
+
+
+def snap_label(divisor: int) -> str:
+    return _SNAP_LABEL.get(divisor, f"1/{divisor}")
+
+
+def density_bucket(divisor: int) -> DensityBucket:
+    """Map a snapping divisor to its density bucket per §3.2."""
+    if divisor in _SLOW_DIVISORS:
+        return DensityBucket.SLOW
+    if divisor in _MAIN_DIVISORS:
+        return DensityBucket.MAIN
+    return DensityBucket.FAST
+
+
+def _snapping_for_note(note_time: float, beatmap: "BeatmapInfo") -> int:
+    """Return the snapping divisor for a note using its active timing point."""
+    tp = beatmap.timing_point_at(note_time)
+    if tp is not None:
+        return _beat_snap(note_time, tp.time, tp.beat_len)
+    # No timing point found — fall back to quarter-note assumption
+    raw_bpm = beatmap.bpm_at(note_time)
+    beat_len = 60000.0 / raw_bpm if raw_bpm > 0 else 500.0
+    return _beat_snap(note_time, 0.0, beat_len)
