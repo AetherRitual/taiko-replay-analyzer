@@ -92,10 +92,18 @@ NoteRecord {
 
   hit_quality          # 300 | 100 | miss
   offset_ms            # signed; NaN for miss
-  was_hit_double       # both same-color keys fired (regardless of is_big)
+  was_hit_double       # both same-color keys fired in one frame (regardless of is_big)
 
-  finger               # M2 | M1 | K1 | K2 | null (miss)
-  hand                 # L | R | LR | null  (derived from finger + layout per §3.4)
+  fingers_pressed      # frozenset of Finger — canonical key record
+                       #   empty set  → miss
+                       #   {M1}       → single normal hit
+                       #   {M1, K1}   → double-key Don hit
+  finger               # Finger | None — convenience alias
+                       #   None on miss; None on double-hit (use fingers_pressed instead)
+                       #   set to the single Finger on normal hits
+  hand                 # L | R | LR | null
+                       #   derived from fingers_pressed + layout per §3.4
+                       #   LR when was_hit_double; null on miss
 
   in_stream            # bool
   stream_id            # int or null
@@ -104,6 +112,10 @@ NoteRecord {
   is_last_in_stream    # bool
 }
 ```
+
+`finger` is a convenience accessor for the common single-key case. Code that needs to
+handle double-hits correctly must use `fingers_pressed`. Downstream metric code
+(finger_usage in §4.2) should iterate `fingers_pressed`, not read `finger`.
 
 The note record is the atomic unit. Everything downstream operates on the note record stream.
 
