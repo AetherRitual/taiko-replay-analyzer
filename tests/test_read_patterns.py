@@ -3,8 +3,8 @@ import math
 import pytest
 from osu_parser import NOTE_DON, NOTE_KAT
 from pattern_reader import (
-    read_patterns, infer_layout,
-    Layout, Hand, DensityBucket, NoteRecord,
+    read_patterns,
+    Hand, DensityBucket, NoteRecord,
 )
 
 
@@ -163,16 +163,4 @@ def test_non_stream_notes_have_null_stream_id(fixture_replay, fixture_beatmap):
             assert not r.is_last_in_stream
 
 
-# ---------------------------------------------------------------------------
-# infer_layout — smoke test (fixture is a KDDK player)
-# ---------------------------------------------------------------------------
-
-def test_infer_layout_returns_kddk_for_fixture(fixture_replay, fixture_beatmap):
-    records = read_patterns(fixture_replay, fixture_beatmap)
-    inferred = infer_layout(records)
-    assert inferred == Layout.KDDK
-
-
-def test_infer_layout_insufficient_data():
-    # With no records → falls back to KDDK
-    assert infer_layout([]) == Layout.KDDK
+# infer_layout() removed from public API — see §3.5 and Phase 2.

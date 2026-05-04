@@ -141,25 +141,36 @@ A stream is a maximal run of notes where consecutive gaps don't exceed `beat_len
 
 Notes outside any stream still appear in the note record list with `in_stream = false`. They contribute to slow-density analysis but not to alt-rate calculations.
 
-### §3.4 Hand resolution from layout
+### §3.4 Hand and finger resolution
 
-Layout maps physical key → color. The player's hand is determined purely by physical key position (M2/M1 = left, K1/K2 = right):
+The pattern reader does not require a layout. Finger and hand come directly from the osr replay:
 
-| Layout | M2 | M1 | K1 | K2 |
-|--------|-----|-----|-----|-----|
-| KDDK   | L Kat | L Don | R Don | R Kat |
-| DDKK   | L Don | L Don | R Kat | R Kat |
-| KKDD   | L Kat | L Kat | R Don | R Don |
+- **Finger** is the physical key the player pressed, encoded in the osr keypress bitmask: M2, M1, K1, or K2. For double-hits, `fingers_pressed` is the frozenset of keys pressed in the same event.
+- **Hand** is derived from finger position only: M2, M1 → L; K1, K2 → R. This is universal across all players and all layouts.
+- **Color** comes from the beatmap, not the replay. A note is Don or Kat because the beatmap says so, regardless of which finger the player used to hit it.
+
+There is no layout-to-finger mapping table because none is needed. The combination `(color, finger)` is what the player actually did; layout is a description of the pattern of those combinations across many notes, not an input that resolves them.
 
 When `was_hit_double = true`, `hand = LR`.
 
-### §3.5 Layout inference — [DEFERRED to Phase 2]
+### §3.5 Layout — deferred to Phase 2 (classifier)
 
-The Phase 1 implementation of `infer_layout()` (hand-color dominance on all hits) is **broken for non-KDDK singletap-style players**. A player who singletaps slow sections with one finger per color produces a finger-color signal identical to KDDK regardless of their true layout. Real discrimination requires stream-based finger-usage data, which the pattern layer now provides but the classifier (§4) has not yet consumed.
+In Phase 1 (the pattern reader) layout is not used. The `--dump-patterns` CLI accepts a `--layout` annotation in the header for human reference only; it does not affect output.
 
-**Phase 1 behaviour:** `infer_layout()` exists in the API but must not be relied upon. The `--dump-patterns` CLI requires `--layout` to be passed explicitly; inference is not used. Callers that cannot provide a layout should pass `Layout.KDDK` and note that hand assignments may be wrong.
+In Phase 2 (the classifier, §4) "layout" becomes a derived classification label, not an input. The label describes a player's habitual mapping of fingers to colors, computed from per-density-bucket statistics. Specifically, layout is a region in the 2D space of (fraction of Dons played on right-hand, fraction of Kats played on right-hand), computed over slow notes:
 
-**Phase 2 plan:** Rebuild `infer_layout()` using per-color finger-usage *within streams only*. In a stream, a DDKK player's Don hits will be exclusively left-hand (M1 or M2), while a KDDK player's Don hits will alternate between M1 (left) and K1 (right). This signal is unambiguous even for players who singletap slow notes. Until Phase 2 is complete, layout must be declared by the user at profile creation.
+| Region | Don-on-R | Kat-on-R | Folk label |
+|--------|----------|----------|------------|
+| Right-hand singletap on slow | high | high | KDDK-family |
+| Left-hand-Don, right-hand-Kat | low | high | DDKK-family |
+| Left-hand singletap on slow | low | low or split | KKDD-family |
+| Mixed | varies | varies | unlabeled |
+
+Thresholds for "high" and "low" will be calibrated against the player corpus during Phase 3 validation. Players whose coordinates fall between regions are reported with their numeric coordinates and no folk label, rather than being forced into a category.
+
+Note that streams are not a reliable layout discriminator: across the five replays examined, all players (regardless of declared layout) used all four keys with full alternation on 1/4 streams. The layout signal lives almost entirely in slow-section finger-color usage.
+
+`infer_layout()` is removed from the public API. Layout, if needed by downstream code, is read from the player's profile (declared at profile creation) until the Phase 2 classifier produces it.
 
 ### §3.6 What the pattern layer does NOT do
 
