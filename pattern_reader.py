@@ -175,3 +175,50 @@ def segment_streams(note_times_ms: list[int], beatmap: "BeatmapInfo") -> list[li
     runs.append(current)
 
     return [r for r in runs if len(r) >= 3]
+
+
+# ---------------------------------------------------------------------------
+# Hand / finger resolution — §3.4
+# ---------------------------------------------------------------------------
+
+from osr_parser import KEY_M1, KEY_M2, KEY_K1, KEY_K2  # noqa: E402
+
+_BIT_TO_FINGER: dict[int, Finger] = {
+    KEY_M2: Finger.M2,
+    KEY_M1: Finger.M1,
+    KEY_K1: Finger.K1,
+    KEY_K2: Finger.K2,
+}
+
+# Which fingers belong to each hand (layout-independent — purely physical position)
+_LEFT_FINGERS  = frozenset({Finger.M2, Finger.M1})
+_RIGHT_FINGERS = frozenset({Finger.K1, Finger.K2})
+
+
+def resolve_fingers(key_mask: int) -> frozenset[Finger]:
+    """
+    Convert a key bitmask to the set of Fingers pressed.
+    Returns empty frozenset for mask 0 (miss).
+    """
+    return frozenset(f for bit, f in _BIT_TO_FINGER.items() if key_mask & bit)
+
+
+def resolve_hand(fingers: frozenset[Finger]) -> Hand | None:
+    """
+    Derive hand from the set of fingers pressed.
+
+    - Empty set (miss) → None
+    - Single finger on left  → Hand.L
+    - Single finger on right → Hand.R
+    - Any two-finger combination → Hand.LR (was_hit_double covers same-color pairs;
+      mixed-color simultaneous presses are treated the same way)
+    """
+    if not fingers:
+        return None
+    left  = fingers & _LEFT_FINGERS
+    right = fingers & _RIGHT_FINGERS
+    if left and right:
+        return Hand.LR
+    if left:
+        return Hand.L
+    return Hand.R
