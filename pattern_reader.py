@@ -136,3 +136,42 @@ def _snapping_for_note(note_time: float, beatmap: "BeatmapInfo") -> int:
     raw_bpm = beatmap.bpm_at(note_time)
     beat_len = 60000.0 / raw_bpm if raw_bpm > 0 else 500.0
     return _beat_snap(note_time, 0.0, beat_len)
+
+
+# ---------------------------------------------------------------------------
+# Stream segmentation — §3.3
+# ---------------------------------------------------------------------------
+
+def _stream_gap_threshold(note_time: float, beatmap: "BeatmapInfo") -> float:
+    """Max allowed gap (ms) between consecutive notes inside a stream."""
+    bpm = beatmap.bpm_at(note_time)
+    if bpm > 0:
+        return 60000.0 / bpm / 4.0 + 5.0
+    return 155.0  # ~90 BPM fallback
+
+
+def segment_streams(note_times_ms: list[int], beatmap: "BeatmapInfo") -> list[list[int]]:
+    """
+    Partition note indices into streams per §3.3.
+
+    Returns a list of streams, each stream being a list of note indices
+    (into note_times_ms) in order. Notes not in any stream are omitted.
+    Minimum stream length: 3 notes.
+    """
+    if len(note_times_ms) < 2:
+        return []
+
+    # Build runs: groups of consecutive notes within the gap threshold
+    runs: list[list[int]] = []
+    current: list[int] = [0]
+    for i in range(1, len(note_times_ms)):
+        gap = note_times_ms[i] - note_times_ms[i - 1]
+        threshold = _stream_gap_threshold(note_times_ms[i - 1], beatmap)
+        if gap <= threshold:
+            current.append(i)
+        else:
+            runs.append(current)
+            current = [i]
+    runs.append(current)
+
+    return [r for r in runs if len(r) >= 3]
