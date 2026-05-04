@@ -1,8 +1,9 @@
 """
 Pattern layer for osu!Taiko replay analysis — §3 of docs/playstyle-detection.md.
 
-Turns (replay, beatmap, layout) into a list of NoteRecord, one per scoreable note.
+Turns (replay, beatmap) into a list of NoteRecord, one per scoreable note.
 No classification, no aggregate metrics — faithful per-note structured records only.
+Layout is not an input: hand assignment is purely physical; layout is a classifier output.
 """
 from __future__ import annotations
 
@@ -272,10 +273,13 @@ from analyzer import _match_hits_to_notes, _filter_gameplay_hits, HIT_MISS  # no
 def read_patterns(
     replay: "OsrReplay",
     beatmap: "BeatmapInfo",
-    layout: Layout,
 ) -> list[NoteRecord]:
     """
-    Turn (replay, beatmap, layout) into a NoteRecord per scoreable note — §3.
+    Turn (replay, beatmap) into a NoteRecord per scoreable note — §3.
+
+    Layout is not a parameter: hand assignment is purely physical (M2/M1→L, K1/K2→R)
+    and requires no knowledge of the player's layout. The layout label is a classifier
+    output (§4), not a pattern-layer input.
 
     Steps:
       1. Match hit events to notes via the existing (correct) matcher in analyzer.
@@ -378,8 +382,7 @@ def infer_layout(records: list[NoteRecord]) -> Layout:
     Phase 2 will replace this with stream-only finger-usage analysis, where DDKK
     vs KDDK is unambiguous (DDKK Don hits stay on one hand even in streams).
 
-    Do NOT use the return value for hand-assignment decisions until Phase 2.
-    The --dump-patterns CLI requires --layout to be passed explicitly.
+    Do NOT use the return value for layout-label decisions until Phase 2.
     """
     don_l = don_r = kat_l = kat_r = 0
     for rec in records:

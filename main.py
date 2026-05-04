@@ -217,22 +217,18 @@ def _cmd_dump_patterns(args) -> None:
 
     print(f"Beatmap: {beatmap.artist} - {beatmap.title} [{beatmap.version}]")
 
-    # --- Layout (required — inference is broken for non-KDDK players, see §3.5) ---
-    if not args.layout:
-        print("Error: --layout is required with --dump-patterns.", file=sys.stderr)
-        print("  Layout inference is unreliable for non-KDDK players (see §3.5).", file=sys.stderr)
-        print("  Pass --layout KDDK, --layout DDKK, or --layout KKDD explicitly.", file=sys.stderr)
-        sys.exit(1)
-    layout_str = args.layout.upper()
-    try:
-        layout = Layout(layout_str)
-    except ValueError:
-        print(f"Error: unknown layout '{layout_str}'. Use KDDK, DDKK, or KKDD.", file=sys.stderr)
-        sys.exit(1)
+    # --- Layout annotation (optional — header only, no effect on output) ---
+    layout_label = "not declared"
+    if args.layout:
+        layout_str = args.layout.upper()
+        if layout_str not in ("KDDK", "DDKK", "KKDD"):
+            print(f"Error: unknown layout '{layout_str}'. Use KDDK, DDKK, or KKDD.", file=sys.stderr)
+            sys.exit(1)
+        layout_label = layout_str
 
     # --- Run pipeline ---
-    records = read_patterns(replay, beatmap, layout)
-    print(f"Layout:  {layout.value} (declared)")
+    records = read_patterns(replay, beatmap)
+    print(f"Layout:  {layout_label} (annotation only — no effect on output)")
     print(f"Notes:   {len(records)}")
     in_stream = sum(1 for r in records if r.in_stream)
     n_streams = len({r.stream_id for r in records if r.stream_id is not None})
