@@ -38,8 +38,6 @@ class SkinLoader:
         self._drum: dict = {}   # size -> Surface
         self._hit_res: dict = {}  # (result_name, h) -> Surface
         self._roll: dict = {}     # (w, h) -> Surface
-        self._bar_bg: dict = {}   # (w, h) -> Surface (right lane bg)
-        self._bar_left: dict = {} # (w, h) -> Surface
 
     # ------------------------------------------------------------------
     # Raw asset loading
@@ -201,38 +199,8 @@ class SkinLoader:
         return result
 
     # ------------------------------------------------------------------
-    # Lane backgrounds
+    # Barlines
     # ------------------------------------------------------------------
-
-    def bar_right(self, w: int, h: int) -> pygame.Surface | None:
-        key = (w, h)
-        if key in self._bar_bg:
-            return self._bar_bg[key]
-        img = self._load_raw('taiko-bar-right.png')
-        if img is None:
-            self._bar_bg[key] = None
-            return None
-        # Tile horizontally to fill width
-        result = pygame.Surface((w, h))
-        iw, ih = img.get_size()
-        scaled_tile = _scale_wh(img, iw, h)
-        tw = scaled_tile.get_width()
-        for x in range(0, w, tw):
-            result.blit(scaled_tile, (x, 0))
-        self._bar_bg[key] = result
-        return result
-
-    def bar_left(self, w: int, h: int) -> pygame.Surface | None:
-        key = (w, h)
-        if key in self._bar_left:
-            return self._bar_left[key]
-        img = self._load_raw('taiko-bar-left.png')
-        if img is None:
-            self._bar_left[key] = None
-            return None
-        scaled = _scale_wh(img, w, h)
-        self._bar_left[key] = scaled
-        return scaled
 
     def barline_surface(self, h: int) -> pygame.Surface | None:
         img = self._load_raw('taiko-barline.png')
@@ -250,5 +218,3 @@ class SkinLoader:
         self._drum.clear()
         self._hit_res.clear()
         self._roll.clear()
-        self._bar_bg.clear()
-        self._bar_left.clear()
