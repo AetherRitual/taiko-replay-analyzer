@@ -10,7 +10,7 @@ Single-developer hobby project. Python 3.11+, pygame 2.x, no other runtime deps.
 
 ## Current state
 
-The codebase is mid-rewrite. The replay parsing, beatmap parsing, hit-window math, and UR computation are correct as far as we know. The **playstyle detection and pattern analysis are being rewritten from scratch** because the original implementation was assembled by trial-and-error threshold tuning and produces unreliable classifications, especially for non-KDDK layouts.
+The codebase is mid-rewrite. Replay parsing, beatmap parsing and UR computation are correct as far as we know. Hit judging (windows and note matching, spec §2.1) was rewritten on 2026-10-19 to osu!stable's rules. It reproduces the game's own 300/100/miss counts for 971 of 988 corpus replays (`pytest -m corpus` checks ≥97%). Check any judging change against that. The **playstyle detection and pattern analysis are being rewritten from scratch** because the original implementation was assembled by trial-and-error threshold tuning and produces unreliable classifications.
 
 A formal spec for the rewrite exists at `docs/playstyle-detection.md`. **Read it before doing anything in `analyzer.py` or pattern-related code.** Every change to playstyle / pattern code must trace back to a section of the spec.
 
@@ -18,28 +18,36 @@ A formal spec for the rewrite exists at `docs/playstyle-detection.md`. **Read it
 
 - **Not restructuring the file layout.** All modules stay flat in the repo root for now. Restructuring happens after the calculations are correct.
 - **Not modifying `analyzer.py`'s existing classifier.** The new pattern reader is built alongside it. Cutover happens once the new path works end-to-end.
-- **Not touching `viewer.py` or `profile_viewer.py`.** UI changes come later.
+- **UI work is limited to showing the new analysis** (spec §4/§5) in `viewer.py` and `profile_viewer.py`, replacing the old classifier's displays. No unrelated UI redesign.
 - **Not adding new features.** Fix the math first.
 
 ## Repo layout (current, flat)
 
 ```
-main.py              # CLI entry point + pygame init
+main.py              # CLI tools; with no tool option starts the app
+app.py               # the app: window, top bar menus, dialogs, background jobs, start page
+compare_view.py      # two plays of one map side by side
 osr_parser.py        # .osr binary parser (correct, leave alone)
-osu_parser.py        # .osu beatmap parser (correct, leave alone)
-analyzer.py          # current playstyle/UR/problem analysis (BEING REPLACED)
-pattern_analysis.py  # 4-note pattern stats for UI (kept; partially reusable)
-profile.py           # player profile persistence (note: shadows stdlib `profile`)
-profile_viewer.py    # profile UI (don't touch)
-viewer.py            # replay viewer UI (don't touch)
+osu_parser.py        # .osu beatmap parser + hit windows (spec §2.1)
+analyzer.py          # hit judging (spec §2.1); old playstyle/problem analysis (BEING REPLACED)
+pattern_reader.py    # pattern layer — spec §3 (new)
+classifier.py        # classification layer — spec §4 (new)
+problems.py          # problem detection — spec §5 (new)
+pattern_stats.py     # pattern weakness — spec §8.1 (new)
+profile.py           # profiles (SQLite), stored playstyle data, per-replay summary cache
+                     #   (note: shadows stdlib `profile`)
+profile_viewer.py    # profile UI
+viewer.py            # replay viewer UI
+audio.py             # song playback at any speed (pitch follows speed)
 skin.py              # skin asset loading
 ui_common.py         # shared font/color constants
 config.py            # config.txt key=value reader
-mass_add.py          # batch profile import
+mass_add.py          # batch helpers: one Songs-folder scan for many replays
 run.bat              # Windows launcher
 skin/                # default skin assets
 docs/                # specs and architecture notes
-tests/               # unit tests + fixtures (NEW — being built out)
+tests/               # unit tests + fixtures; `pytest -m corpus` validates the classifier
+                     #   against `player profile replays/` (local only, needs Songs folder)
 ```
 
 ## Conventions
@@ -48,6 +56,7 @@ tests/               # unit tests + fixtures (NEW — being built out)
 - Type hints on public functions and dataclasses. Internal helpers can skip them when obvious.
 - `dataclass` for data containers. `@dataclass(frozen=True)` for immutable records.
 - No external deps beyond pygame for runtime. Test deps (pytest) are fine.
+- Code must run on both pygame 2.x and pygame-ce. `requirements.txt` and `run.bat` install pygame-ce, because pygame 2.6.1 has no Windows wheels past Python 3.13. Verified on Windows Python 3.15 under Wine, 2026-10-19.
 - Avoid local imports inside function bodies — they usually mean a module structure problem. If you hit a circular import, surface it for discussion rather than papering over it.
 - Format with whatever; don't bikeshed.
 
@@ -65,14 +74,14 @@ tests/               # unit tests + fixtures (NEW — being built out)
 
 ## Domain notes (important for playstyle work)
 
-- **Layout** = the player's key mapping. Three layouts supported: KDDK (default), DDKK, KKDD. The keys M2/M1/K1/K2 are physical positions left-to-right; the layout determines which keys play which color.
-- **Hand** = which physical hand pressed a key. M2+M1 = left, K1+K2 = right, regardless of layout.
+- **Layout** = KDDK only. This is a personal tool; DDKK/KKDD are out of scope. The .osr key bits are game actions (M1/K1 = Don, M2/K2 = Kat), which match physical positions M2/M1/K1/K2 left-to-right only under KDDK.
+- **Hand** = which physical hand pressed a key. M2+M1 = left, K1+K2 = right.
 - **Finger** = the specific key pressed (one of M2/M1/K1/K2). Distinct from hand.
-- **Snapping** = the beat subdivision a note lands on (1/2, 1/4, 1/6, etc.).
-- **Density bucket** = grouped snappings: slow (1/1, 1/2), main (1/3, 1/4), fast (1/6+).
-- **Stream** = a maximal run of notes with no gap larger than `beat_length/4 + 5ms`. Minimum length 3 notes.
-
-The existing code has bugs around DDKK/KKDD layouts because it hardcodes KDDK assumptions in hand resolution. The rewrite fixes this by making layout an explicit input to the pattern reader.
+- **Snapping** = the beat subdivision a note lands on (1/2, 1/4, 1/6, etc.). Informational only.
+- **Real gap** = chart gap ÷ mod rate (DT/NC 1.5, HT 0.75).
+- **Stream link** = two consecutive notes at stream speed: real gap ≤ 85ms always, > 110ms never, in between only if snapped 1/3 or finer. See spec §3.2.
+- **Density bucket** = from stream links: fast (linked, gap < 50ms), main (linked), slow (unlinked).
+- **Stream** = a maximal run of linked notes. Minimum length 3 notes.
 
 ## The spec is the source of truth
 

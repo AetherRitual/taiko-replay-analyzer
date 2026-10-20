@@ -1,14 +1,22 @@
-# User config and cache (auto-generated on first run)
+# User config, caches and crash reports (made on the user's machine)
 config.txt
 beatmap_cache.json
+crash.log
 
-# Replay files
+# Replay files: your own stay local…
 *.osr
+replays/
+# …except the example players and the test fixtures
+!/player profile replays/**/*.osr
+!/tests/fixtures/*.osr
+
 .claude/
+
 # Python
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # Virtual environment (created by run.bat)
 .venv/
