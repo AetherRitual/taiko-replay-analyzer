@@ -1,0 +1,359 @@
+"""The app shell: screens, menus, dialogs and jobs, headless (dummy video driver)."""
+import os
+import shutil
+import time
+from pathlib import Path
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+
+import pygame
+import pytest
+
+import app as app_shell
+import config as cfg
+import main
+import osu_parser
+import profile as store
+from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, ProgressDialog
+from compare_view import CompareScreen
+from profile_viewer import SEARCH_TAB, ProfileViewer
+from viewer import Viewer
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(scope="module")
+def screen():
+    pygame.init()
+    yield pygame.display.set_mode((1920, 1080))
+    pygame.quit()
+
+
+@pytest.fixture
+def app(screen, tmp_path, monkeypatch):
+    """An app with empty profile and playstyle stores, its own config and a Songs folder of the fixtures."""
+    monkeypatch.setattr(store, "PROFILE_DIR", tmp_path / "profiles")
+    monkeypatch.setattr(store, "PLAYSTYLE_DIR", tmp_path / "playstyle")
+    monkeypatch.setattr(cfg, "_CONFIG_PATH", tmp_path / "config.txt")
+    monkeypatch.setattr(osu_parser, "_CACHE_PATH", tmp_path / "beatmap_cache.json")
+    songs = tmp_path / "Songs"
+    songs.mkdir()
+    shutil.copy(FIXTURES / "map.osu", songs / "map.osu")
+    monkeypatch.setattr(app_shell, "CORPUS", tmp_path / "examples")     # none unless a test makes them
+    a = App(screen, songs)
+    a.show_home()
+    return a
+
+
+def _settle(app, timeout=20.0):
+    """Run frames until every job has finished and been handled."""
+    end = time.time() + timeout
+    while app.jobs and time.time() < end:
+        app.frame(0.01)
+        time.sleep(0.01)
+    app.frame(0.01)
+    assert not app.jobs
+
+
+def _click(app, rect):
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=rect.center))
+
+
+def _key(app, key, mod=0):
+    app.handle_event(pygame.event.Event(pygame.KEYDOWN, key=key, mod=mod, unicode=""))
+
+
+def _button(dialog, label):
+    return next(b for b in dialog.buttons if b.label.startswith(label))
+
+
+def test_starts_on_the_home_page_without_profiles(app):
+    app.frame(0.01)
+    assert isinstance(app.screen, HomeScreen) and app.profile is None
+
+
+def test_opening_a_new_players_replay_asks_and_creates_their_profile(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    assert isinstance(app.dialogs[-1], ProgressDialog)
+    _settle(app)
+    ask = app.dialogs[-1]
+    assert isinstance(ask, MessageDialog) and ask.title.startswith("New player")
+    app.frame(0.01)                                   # lays out the buttons
+    _click(app, _button(ask, "Create profile").rect)
+    app.frame(0.01)
+    assert isinstance(app.screen, Viewer)
+    profile = app.pm.find_profile(app.loaded.replay.player_name)
+    assert len(profile["replays"]) == 1 and app.profile["display_name"] == profile["display_name"]
+    # again: the profile exists now, so it's saved without asking (already there: not twice)
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    assert isinstance(app.screen, Viewer) and len(app.pm.find_profile(profile["display_name"])["replays"]) == 1
+
+
+def test_viewer_p_goes_to_the_profile_and_back(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    _key(app, pygame.K_p)
+    assert isinstance(app.screen, ProfileViewer)
+    app.back_to_replay()
+    assert isinstance(app.screen, Viewer)
+
+
+def test_missing_beatmap_offers_the_replay_without_it(app):
+    (app.songs_folder / "map.osu").unlink()
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    missing = app.dialogs[-1]
+    assert missing.title == "Beatmap not found"
+    app.frame(0.01)
+    _click(app, _button(missing, "Open without the map").rect)
+    app.frame(0.01)
+    assert isinstance(app.screen, Viewer) and not app.loaded.beatmap.hit_objects
+    assert not app.dialogs and app.pm.list_profiles() == []       # shown, not saved
+
+
+def test_menus_open_run_and_close(app):
+    app.frame(0.01)
+    profiles_menu = next(r for r, i in app.menu_rects if app.menus[i][0] == "Profiles")
+    _click(app, profiles_menu)
+    app.frame(0.01)
+    assert app.open_menu is not None
+    new = next(r for r, item in app.item_rects if item.label == "New profile…")
+    _click(app, new)
+    assert app.open_menu is None and isinstance(app.dialogs[-1], InputDialog)
+    for ch in "Somebody":
+        app.handle_event(pygame.event.Event(pygame.TEXTINPUT, text=ch))
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    assert isinstance(app.screen, ProfileViewer) and app.profile["display_name"] == "Somebody"
+    assert cfg.get("last_profile") == "Somebody"
+    # disabled items do nothing; Esc closes an open menu
+    _click(app, profiles_menu)
+    app.frame(0.01)
+    _key(app, pygame.K_ESCAPE)
+    assert app.open_menu is None
+
+
+def test_switch_and_delete_profiles(app):
+    for name in ("Alpha", "Beta"):
+        app.pm.create_profile(name)
+    _key(app, pygame.K_p, pygame.KMOD_CTRL)
+    pick = app.dialogs[-1]
+    assert isinstance(pick, ListDialog) and [it[0] for it in pick.items] == ["Alpha", "Beta"]
+    for ch in "bet":
+        app.handle_event(pygame.event.Event(pygame.TEXTINPUT, text=ch))
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    assert app.profile["display_name"] == "Beta" and isinstance(app.screen, ProfileViewer)
+    app.delete_profile_dialog()
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Delete").rect)
+    assert app.pm.find_profile("Beta") is None and isinstance(app.screen, HomeScreen)
+
+
+def test_dropping_a_folder_offers_to_add_its_replays(app, tmp_path):
+    folder = tmp_path / "replays"
+    folder.mkdir()
+    shutil.copy(FIXTURES / "replay.osr", folder / "a.osr")
+    app.handle_event(pygame.event.Event(pygame.DROPFILE, file=str(folder)))
+    dialog = app.dialogs[-1]
+    assert isinstance(dialog, InputDialog) and dialog.field.value == str(folder)
+    _key(app, pygame.K_RETURN)
+    _settle(app)
+    assert app.dialogs[-1].title == "Replays added"
+    assert len(app.pm.list_profiles()) == 1
+
+
+def test_job_errors_are_shown_and_cancel_stops_it(app):
+    def fail(job):
+        raise ValueError("broken file")
+    app.run_job(Job("Testing", fail))
+    _settle(app)
+    assert app.dialogs[-1].title == "Testing: failed"
+
+    def slow(job):
+        for i in range(1000):
+            job.progress(i, 1000)
+            time.sleep(0.005)
+    app.run_job(Job("Slow", slow))
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Cancel").rect)
+    _settle(app)
+    assert any(t[0] == "Slow: cancelled" for t in app.toasts)
+
+
+def test_every_screen_draws_with_the_bar_menus_and_dialogs(app):
+    app.pm.create_profile("Alpha")
+    for show in (app.show_home, lambda: app.show_profile(app.pm.find_profile("Alpha"))):
+        show()
+        for i in range(len(app.menus)):
+            app.open_menu = i
+            app.frame(0.01)
+        app.open_menu = None
+        for dialog in (app.shortcuts_dialog, app.about_dialog, app.songs_folder_dialog,
+                       app.open_replay_dialog, app.switch_profile_dialog):
+            dialog()
+            app.frame(0.01)
+            app.dialogs.clear()
+
+
+def test_adding_a_folder_hashes_the_songs_folder_once(app, tmp_path, monkeypatch):
+    folder = tmp_path / "replays"
+    folder.mkdir()
+    for name in ("a.osr", "b.osr"):
+        shutil.copy(FIXTURES / "replay.osr", folder / name)
+    shutil.copy(FIXTURES / "duski.osr", folder / "c.osr")          # its map isn't in the Songs folder
+
+    def no_search(*a, **k):
+        raise AssertionError("searched the Songs folder for one replay")
+    monkeypatch.setattr(app_shell, "find_beatmap_by_md5", no_search)
+    app.mass_add(str(folder))
+    _settle(app)
+    done = app.dialogs[-1]
+    assert done.title == "Replays added"
+    assert any("without a map" in text and " 1 without" in text for text, _ in done.lines)
+
+
+def test_rebuild_asks_for_the_start_date_and_uses_only_those_replays(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    played = app.profile["replays"][0]["date"]
+    app.rebuild_playstyle()
+    ask = app.dialogs[-1]
+    assert isinstance(ask, InputDialog) and ask.field.value == ""
+    later = str(int(played[:4]) + 1)
+    ask.field.value = later
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    assert isinstance(app.dialogs[-1], MessageDialog) and "Nothing to rebuild" in app.dialogs[-1].title
+    assert app.pm.find_profile(app.profile["display_name"])["since"] == later
+    app.dialogs.clear()
+    app.rebuild_playstyle()
+    assert app.dialogs[-1].field.value == later                     # remembered
+    app.dialogs[-1].field.value = ""
+    _key(app, pygame.K_RETURN)
+    _settle(app)
+    stored = store.load_playstyles()[app.profile["display_name"]]
+    assert stored.profile.replay_count == 1
+
+
+def test_new_replays_are_the_unknown_taiko_ones_after_the_checkpoint(tmp_path):
+    folder = tmp_path / "Replays"
+    folder.mkdir()
+    old, new, known = folder / "old.osr", folder / "new.osr", folder / "known.osr"
+    for p in (old, new, known):
+        shutil.copy(FIXTURES / "replay.osr", p)
+    shutil.copy(FIXTURES / "replay2.osr", new)
+    os.utime(old, (1000, 1000))
+    found, newest = app_shell.new_replays([folder], since=2000, known=set())
+    assert {p.name for p, _ in found} == {"new.osr", "known.osr"} and newest > 2000
+    md5_known = next(r for p, r in found if p.name == "known.osr").replay_md5
+    found, _ = app_shell.new_replays([folder, tmp_path / "missing"], since=2000, known={md5_known})
+    assert [p.name for p, _ in found] == ["new.osr"]
+
+
+def test_watched_replays_show_in_the_bar_and_can_be_added(app, tmp_path, monkeypatch):
+    folder = tmp_path / "Replays"
+    folder.mkdir()
+    monkeypatch.setattr(app, "watch_folders", lambda: [folder])
+    app.check_new_replays(wait=True)                 # first look: a checkpoint, nothing offered
+    assert app.inbox == []
+    shutil.copy(FIXTURES / "replay.osr", folder / "fresh.osr")
+    os.utime(folder / "fresh.osr", None)
+    app.check_new_replays(wait=True)
+    assert [p.name for p, _ in app.inbox] == ["fresh.osr"]
+    app.frame(0.01)
+    _click(app, app.inbox_rect)
+    dialog = app.dialogs[-1]
+    app.frame(0.01)
+    _click(app, _button(dialog, "Add all").rect)
+    _settle(app)
+    assert app.inbox == [] and len(app.pm.list_profiles()) == 1
+    app.check_new_replays(wait=True)                 # added: not offered again
+    assert app.inbox == []
+
+
+def test_a_replay_can_be_removed_from_the_viewer_or_the_search_list(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    name = app.profile["display_name"]
+    app.remove_current_replay()
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Remove").rect)
+    assert app.pm.find_profile(name)["replay_count"] == 0
+    assert (FIXTURES / "replay.osr").exists()                      # the file stays
+    # from the profile's Search tab: Delete on the selected row
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.show_profile(app.pm.find_profile(name))
+    pv = app.screen
+    pv._active_tab = SEARCH_TAB
+    app.frame(0.01)
+    pv._hovered = 0
+    _key(app, pygame.K_DELETE)
+    assert app.dialogs[-1].title == "Remove this replay?"
+
+
+def test_two_plays_of_a_map_are_compared_and_one_opens_at_a_moment(app, tmp_path):
+    for name in ("a.osr", "b.osr"):
+        shutil.copy(FIXTURES / "replay.osr", tmp_path / name)
+    app.open_path(str(tmp_path / "a.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    profile = app.profile
+    # a second play of the same map (the same file, saved as another replay)
+    rec = dict(profile["replays"][0], replay_md5="other", date="2030-01-01", osr_path=str(tmp_path / "b.osr"))
+    app.pm.add_replay(profile, rec)
+    app.compare_dialog(profile["replays"])
+    _settle(app)
+    screen = app.screen
+    assert isinstance(screen, CompareScreen) and screen.diffs == []      # identical plays
+    app.frame(0.01)
+    _click(app, screen.strip.move(0, app.bar_h))                          # the content starts below the bar
+    assert isinstance(app.screen, Viewer)
+
+
+def test_a_crash_is_written_to_the_crash_log(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(main, "CRASH_LOG", tmp_path / "crash.log")
+    try:
+        raise RuntimeError("drawing failed")
+    except RuntimeError:
+        main._write_crash_log()
+    log = (tmp_path / "crash.log").read_text(encoding="utf-8")
+    assert "RuntimeError: drawing failed" in log and "pygame" in log
+    assert "crash.log" in capsys.readouterr().err
+
+
+
+def test_example_players_are_set_up_once_on_first_launch(app, tmp_path):
+    player = tmp_path / "examples" / "some player"
+    player.mkdir(parents=True)
+    shutil.copy(FIXTURES / "replay.osr", player / "a.osr")
+    app._first_launch_examples()
+    assert app.jobs and not app.dialogs                    # quietly, in the background
+    _settle(app)
+    profiles = app.pm.list_profiles()
+    assert [p["replay_count"] for p in profiles] == [1]
+    assert profiles[0]["display_name"] in store.load_playstyles()
+    assert cfg.get("examples_built") == "1"
+    app._first_launch_examples()                           # only once
+    assert not app.jobs
+
+
+def test_example_players_wait_for_a_songs_folder(app, tmp_path):
+    (tmp_path / "examples" / "p").mkdir(parents=True)
+    app.songs_folder = None
+    app._first_launch_examples()
+    assert not app.jobs and cfg.get("examples_built") == ""
