@@ -121,22 +121,38 @@ class BeatmapInfo:
             od = od * 0.5
         return od
 
-    def hit_windows(self, mods: int = 0) -> tuple:
-        """Return (great_ms, good_ms) hit windows, adjusted for mods.
-
-        osu!Taiko formulas (each side, in game-clock ms):
-            Great: 50 - 3 * OD
-            Good:  120 - 8 * OD
-        OD 10 → Great ±20ms, Good ±40ms.
-        These are game-time values; replay timestamps are also in game time,
-        so no rate adjustment is needed for DT/HT.
+    def hit_windows(self, mods: int = 0) -> tuple[int, int, int]:
         """
-        od = self.adjusted_od(mods)
-        great = max(1.0, 50.0 - 3.0 * od)
-        # osu!stable enforces a minimum good window of 50ms regardless of OD,
-        # confirmed empirically (OD10 replays show hits at ±48ms scored as 100).
-        good  = max(50.0, 120.0 - 8.0 * od)
-        return great, good
+        (300, 100, miss) windows in ms each side, as osu!stable taiko (spec §2.1):
+        interpolated by the mod-adjusted OD and rounded down. A hit is a 300 or 100
+        strictly inside its window; the miss window includes its edge. Song-time
+        values, like replay timestamps, so DT/HT need no adjustment.
+        """
+        return hit_windows_for_od(self.adjusted_od(mods))
+
+
+def _difficulty_range(od: float, at0: float, at5: float, at10: float) -> float:
+    """osu!'s piecewise-linear OD interpolation through the values at OD 0, 5 and 10."""
+    if od > 5:
+        return at5 + (at10 - at5) * (od - 5) / 5
+    if od < 5:
+        return at5 - (at5 - at0) * (5 - od) / 5
+    return at5
+
+
+def hit_windows_for_od(od: float) -> tuple[int, int, int]:
+    """(300, 100, miss) windows in whole ms for an OD (spec §2.1)."""
+    return (int(_difficulty_range(od, 50, 35, 20)),
+            int(_difficulty_range(od, 120, 80, 50)),
+            int(_difficulty_range(od, 135, 95, 70)))
+
+
+def rate_adjusted_od(od: float, rate: float) -> float:
+    """
+    The OD a DT/HT play is equivalent to: the OD whose 300 window (50 − 3×OD) equals
+    this play's 300 window in real time. E.g. OD 7.2 with DT (1.5×) ≈ 10.36. Can pass 10.
+    """
+    return (50 - (50 - 3 * od) / rate) / 3
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +190,8 @@ class NullBeatmap:
     def adjusted_od(self, mods: int = 0) -> float:
         return self.od
 
-    def hit_windows(self, mods: int = 0) -> tuple:
-        return (50.0, 120.0)     # OD 5 defaults
+    def hit_windows(self, mods: int = 0) -> tuple[int, int, int]:
+        return hit_windows_for_od(5.0)
 
 
 # ---------------------------------------------------------------------------

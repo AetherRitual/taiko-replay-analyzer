@@ -1,7 +1,7 @@
-"""Analyze a Taiko replay: match hits to notes, compute stats, detect playstyle issues."""
+"""Analyze a Taiko replay: match hits to notes (spec §2.1), timing stats and accuracy problems (§5.3)."""
 import bisect
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional, Dict, Tuple
 
 from osr_parser import OsrReplay, HitEvent, KEY_M1, KEY_M2, KEY_K1, KEY_K2, DON_MASK, KAT_MASK
@@ -15,7 +15,7 @@ HIT_300  = "300"
 HIT_100  = "100"
 HIT_MISS = "miss"
 
-# Big note threshold (both same-type keys within this ms of each other)
+# A big note's second key must come less than this many ms after the first (osu! wiki)
 BIG_NOTE_WINDOW = 30
 
 
@@ -42,33 +42,11 @@ class NoteResult:
 
 
 @dataclass
-class PlaystyleInfo:
-    name: str              # "Full-Alt", "Semi-Alt", "Singletap", "Roll", "Unknown"
-    alt_rate: float        # fraction of same-type consecutive notes that alternate hands
-    left_bias: float       # fraction of all hits using left hand (0.5 = balanced)
-    double_taps: List[int] # timestamps where alt player double-tapped
-    layout: str            # "KDDK", "DDKK", "KDKD", "Unknown"
-    notes: str             # human-readable summary
-    don_finger_alt: float = 0.0   # D-D pairs where M1↔K1 alternate (useful for DDKK)
-    kat_finger_alt: float = 0.0   # K-K pairs where M2↔K2 alternate (useful for DDKK)
-    primary_don: str = "M1"       # "M1" or "K1" — which Don key is used more
-    primary_kat: str = "K2"       # "M2" or "K2" — which Kat key is used more
-    phrase_start_alt_rate: float = 0.5        # Full-Alt % = min(L_rate, R_rate)
-    phrase_alt_L_rate: float = 0.5            # correct when expected hand = L
-    phrase_alt_R_rate: float = 0.5            # correct when expected hand = R
-    phrase_alt_best: float = 0.5              # best rolling-window Full-Alt %
-    phrase_alt_worst: float = 0.5             # worst rolling-window Full-Alt %
-    phrase_alt_sections: List[float] = field(default_factory=list)  # downsampled series for sparkline
-    phrase_count: int = 0                     # number of detected phrases (reliability indicator)
-    bridge_alt_rate: float = 0.5              # alternation rate on single notes bridging two phrases
-    bridge_pair_count: int = 0                # number of bridge transitions sampled
-
-
-@dataclass
 class ProblemSection:
     start_ms: int
     end_ms: int
-    kind: str              # "miss_cluster", "high_ur", "timing_drift", "double_tap", "alt_break"
+    kind: str              # "miss_cluster", "hundred_cluster", "high_ur", "timing_drift",
+                           # "alt_break", "off_style"
     description: str
     severity: float        # 0-1
 
@@ -81,7 +59,6 @@ class AnalysisResult:
     mean_offset: float              # average offset of 300s in ms
     early_rate: float               # fraction of 300s that are early
     local_ur: List[Tuple[int, float]]  # (note_index, running_ur over last 30 hits)
-    playstyle: PlaystyleInfo
     problems: List[ProblemSection]
     section_stats: List[Dict]       # per-section breakdown
 
@@ -136,64 +113,66 @@ def _filter_gameplay_hits(events: List[HitEvent]) -> List[HitEvent]:
 def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
                          mods: int = 0) -> List[NoteResult]:
     """
-    Match hit events to notes the way osu! does: process events in chronological
-    order and assign each one to the closest unmatched note of the correct type
-    within the hit window.
-
-    Processing note-first (old approach) caused "event stealing" — an early note
-    would consume an event at the edge of its window that was a far better match
-    for the next note, producing phantom misses on 0-miss replays.
+    Judge the replay as osu!stable taiko does (spec §2.1). Presses go, in time order,
+    to the earliest note not yet judged: a wrong colour is a miss, and so is a press
+    inside the miss window but outside the 100 window, early or late. A note still
+    waiting when its late miss window passes is a miss. Don + kat in one frame does
+    nothing, presses during drumrolls/dendens go to them, and a big note's second
+    key less than BIG_NOTE_WINDOW ms later belongs to that note.
     """
-    great_ms, good_ms = beatmap.hit_windows(mods)
-
+    great_ms, good_ms, miss_ms = beatmap.hit_windows(mods)
     notes = [n for n in beatmap.hit_objects if n.kind in (NOTE_DON, NOTE_KAT)]
-    # matched_ev[i] = (event, offset) for note i, or None
-    matched_ev: List[Optional[tuple]] = [None] * len(notes)
+    spans = [(o.time, o.end_time) for o in beatmap.hit_objects if o.kind in (NOTE_ROLL, NOTE_SPIN)]
+    span_starts = [a for a, _ in spans]
+    judged: List[Optional[tuple]] = [None] * len(notes)   # (result, event) per note
+    nxt = 0
+    big_hit: Optional[tuple] = None   # (time, colour) of a big note hit with one key
 
-    # Build per-type sorted index for fast range lookup
-    don_indices = [i for i, n in enumerate(notes) if n.kind == NOTE_DON]
-    kat_indices = [i for i, n in enumerate(notes) if n.kind == NOTE_KAT]
-    don_times   = [notes[i].time for i in don_indices]
-    kat_times   = [notes[i].time for i in kat_indices]
-
-    for ev in events:  # events are already in chronological order
+    for ev in events:  # chronological
         kt = _key_type(ev.new_keys)
-        if kt in ("don", "big_don"):
-            idx_list, times_list = don_indices, don_times
-        elif kt in ("kat", "big_kat"):
-            idx_list, times_list = kat_indices, kat_times
-        else:
+        if kt in ("none", "mixed"):
+            continue   # don + kat in one frame does nothing
+        colour = NOTE_DON if kt in ("don", "big_don") else NOTE_KAT
+
+        # Notes whose late miss window has passed are misses
+        while nxt < len(notes) and ev.t - notes[nxt].time > miss_ms:
+            if judged[nxt] is None:
+                judged[nxt] = (HIT_MISS, None)
+            nxt += 1
+
+        if big_hit is not None and ev.t - big_hit[0] < BIG_NOTE_WINDOW and colour == big_hit[1]:
+            big_hit = None
+            continue   # the big note's second key
+        k = bisect.bisect_right(span_starts, ev.t) - 1
+        if k >= 0 and ev.t <= spans[k][1]:
+            continue   # a drumroll or denden takes it
+        if nxt >= len(notes):
             continue
+        note = notes[nxt]
+        offset = ev.t - note.time
+        if offset < -miss_ms:
+            continue   # too early to count for anything
 
-        # Binary-search for notes whose window contains ev.t
-        # Assign to the EARLIEST unmatched note whose hit window is still open —
-        # this matches osu!'s real-time engine: hits go to the current (oldest) active note,
-        # not the geometrically closest one.
-        lo = bisect.bisect_left(times_list, ev.t - good_ms)
-        hi = bisect.bisect_right(times_list, ev.t + good_ms)
+        if colour != note.kind:
+            result = HIT_MISS
+        elif abs(offset) < great_ms:
+            result = HIT_300
+        elif abs(offset) < good_ms:
+            result = HIT_100
+        else:
+            result = HIT_MISS
+        judged[nxt] = (result, ev)
+        if note.is_big and result != HIT_MISS and kt in ("don", "kat"):
+            big_hit = (ev.t, colour)
+        nxt += 1
 
-        for pos in range(lo, hi):
-            ni = idx_list[pos]
-            if matched_ev[ni] is not None:
-                continue
-            # First eligible note wins (earliest in time)
-            matched_ev[ni] = (ev, ev.t - notes[ni].time)
-            break
-
-    # Build results list in note order
     results = []
     for idx, note in enumerate(notes):
-        m = matched_ev[idx]
-        if m is not None:
-            ev, offset = m
-            if abs(offset) <= great_ms:
-                result = HIT_300
-            else:
-                result = HIT_100
-            results.append(NoteResult(note, result, offset, ev.t, ev.new_keys, idx))
-        else:
+        result, ev = judged[idx] or (HIT_MISS, None)
+        if result == HIT_MISS:
             results.append(NoteResult(note, HIT_MISS, float("nan"), -1, 0, idx))
-
+        else:
+            results.append(NoteResult(note, result, ev.t - note.time, ev.t, ev.new_keys, idx))
     return results
 
 
@@ -228,373 +207,10 @@ def _compute_local_ur(results: List[NoteResult], window: int = 30) -> List[Tuple
 
 
 # ---------------------------------------------------------------------------
-# Phrase detection helpers
+# Accuracy problems (spec §5.3)
 # ---------------------------------------------------------------------------
 
-def _stream_gap_threshold(beatmap, time_ms: float) -> float:
-    """
-    Max gap (ms) between consecutive notes to still be in the same stream/phrase.
-    Uses beat_len/4 + 5ms (the discord suggestion) at the current BPM.
-    Falls back to 150ms in portable mode (no beatmap timing data).
-    """
-    bpm = beatmap.bpm_at(time_ms)
-    if bpm > 0:
-        return 60000.0 / bpm / 4.0 + 5.0
-    return 150.0   # ~100 BPM 1/4 note — portable fallback
-
-
-def _split_into_phrases(notes, beatmap, min_phrase_notes: int = 2):
-    """
-    Split a sorted list of NoteResults into phrases.
-    A new phrase begins whenever the gap to the next note exceeds
-    beat_len/4 + 5ms at the current BPM.
-    """
-    if not notes:
-        return []
-    phrases = []
-    current = [notes[0]]
-    for i in range(1, len(notes)):
-        gap = notes[i].note.time - notes[i - 1].note.time
-        threshold = _stream_gap_threshold(beatmap, notes[i - 1].note.time)
-        if gap > threshold:
-            if len(current) >= min_phrase_notes:
-                phrases.append(current)
-            current = [notes[i]]
-        else:
-            current.append(notes[i])
-    if len(current) >= min_phrase_notes:
-        phrases.append(current)
-    return phrases
-
-
-# ---------------------------------------------------------------------------
-# Playstyle detection — helpers
-# ---------------------------------------------------------------------------
-
-def _count_sides(all_note_hits: List[NoteResult]) -> Tuple[int, int]:
-    """Count individual L and R hits (big notes excluded — they don't bias a side)."""
-    left_count = right_count = 0
-    for r in all_note_hits:
-        s = _key_side(r.key_used)
-        if s == "L":   left_count  += 1
-        elif s == "R": right_count += 1
-    return left_count, right_count
-
-
-def _compute_global_alt(phrases) -> Tuple[float, int, int, List[int]]:
-    """
-    L-R alternation rate across all within-phrase note pairs.
-    Returns (alt_rate, alts, pairs, double_tap_times).
-    """
-    alts = pairs = 0
-    double_taps: List[int] = []
-    for phrase in phrases:
-        for i in range(1, len(phrase)):
-            ps = _key_side(phrase[i - 1].key_used)
-            cs = _key_side(phrase[i].key_used)
-            if ps == "LR" or cs == "LR":
-                continue
-            pairs += 1
-            if ps != cs:
-                alts += 1
-            elif phrase[i].note.time - phrase[i - 1].note.time < 250:
-                double_taps.append(phrase[i].hit_time)
-    return alts / max(1, pairs), alts, pairs, double_taps
-
-
-def _compute_don_stream_alt(phrases) -> Tuple[float, int, int]:
-    """
-    Alternation rate on adjacent D-D pairs within phrases.
-    Returns (alt_rate, alts, total).
-    """
-    alts = total = 0
-    for phrase in phrases:
-        prev_was_don = False
-        prev_don     = None
-        for r in phrase:
-            is_don = r.note.kind == NOTE_DON and _is_don_key(r.key_used)
-            if is_don:
-                if prev_was_don and prev_don is not None:
-                    ps = _key_side(prev_don.key_used)
-                    cs = _key_side(r.key_used)
-                    if ps not in ("LR",) and cs not in ("LR",):
-                        total += 1
-                        if ps != cs:
-                            alts += 1
-                prev_don     = r
-                prev_was_don = True
-            else:
-                prev_was_don = False   # Kat breaks Don-Don adjacency
-    return alts / max(1, total), alts, total
-
-
-def _compute_phrase_alt_rates(phrases, all_note_hits, beatmap) -> Tuple:
-    """
-    Cross-phrase starting-hand alternation.
-
-    For each phrase, look up the last note played before it (within 2 measures).
-    Split by EXPECTED hand (L or R) and measure accuracy in each bucket separately.
-    This removes the structural bias from even/odd phrase lengths:
-      - A true full-alt player scores high on BOTH buckets
-      - A resetter scores ~100% on their preferred hand and ~0% on the other
-
-    Returns (L_rate, R_rate, pair_results, enough_phrases)
-    where L_rate/R_rate are None if fewer than 4 samples in that bucket.
-    """
-    exp_L_total = exp_L_correct = 0
-    exp_R_total = exp_R_correct = 0
-    pair_results: List[int] = []   # 1/0 per phrase (for rolling window/sparkline)
-
-    for phrase in phrases:
-        if len(phrase) < 4:
-            continue
-        first_hand = None
-        for r in phrase:
-            s = _key_side(r.key_used)
-            if s != "LR":
-                first_hand = s
-                break
-        if first_hand is None:
-            continue
-        phrase_start_time = phrase[0].note.time
-        bpm_here = beatmap.bpm_at(phrase_start_time)
-        max_gap  = max(2000.0, 60000.0 / bpm_here * 8) if bpm_here > 0 else 4000.0
-        last_before_hand = None
-        for r in reversed(all_note_hits):
-            if r.note.time >= phrase_start_time:
-                continue
-            if phrase_start_time - r.note.time > max_gap:
-                break
-            s = _key_side(r.key_used)
-            if s != "LR":
-                last_before_hand = s
-                break
-        if last_before_hand is None:
-            continue
-        expected = "R" if last_before_hand == "L" else "L"
-        correct  = (first_hand == expected)
-        pair_results.append(1 if correct else 0)
-        if expected == "L":
-            exp_L_total += 1
-            if correct: exp_L_correct += 1
-        else:
-            exp_R_total += 1
-            if correct: exp_R_correct += 1
-
-    L_rate = exp_L_correct / exp_L_total if exp_L_total >= 4 else None
-    R_rate = exp_R_correct / exp_R_total if exp_R_total >= 4 else None
-    enough_phrases = (exp_L_total >= 4 and exp_R_total >= 4)
-    return L_rate, R_rate, pair_results, enough_phrases
-
-
-def _rolling_phrase_alt(pair_results: List[int], window: int = 10) -> Tuple[float, float, List[float]]:
-    """
-    Compute rolling-window Full-Alt % from per-phrase correct/incorrect data.
-    Returns (best, worst, sections_for_sparkline).
-    """
-    if len(pair_results) >= window:
-        rolling = [
-            sum(pair_results[i:i + window]) / window
-            for i in range(len(pair_results) - window + 1)
-        ]
-        step = max(1, len(rolling) // 30)
-        return max(rolling), min(rolling), rolling[::step]
-    if pair_results:
-        avg = sum(pair_results) / len(pair_results)
-        return avg, avg, [avg]
-    return 0.5, 0.5, []
-
-
-def _compute_bridge_alt(all_note_hits: List[NoteResult], beatmap) -> Tuple[float, int]:
-    """
-    Alternation rate on bridge notes — single notes between two phrases.
-    Both surrounding gaps must exceed the stream threshold but be under 1.5 beats
-    (otherwise it's a full rest, not a bridge).
-    Returns (bridge_alt_rate, bridge_pair_count).
-    """
-    alts = total = 0
-    for i in range(1, len(all_note_hits) - 1):
-        t_prev = all_note_hits[i - 1].note.time
-        t_cur  = all_note_hits[i].note.time
-        t_next = all_note_hits[i + 1].note.time
-        gap_before = t_cur  - t_prev
-        gap_after  = t_next - t_cur
-        bpm = beatmap.bpm_at(t_cur)
-        beat_len = 60000.0 / bpm if bpm > 0 else 500.0
-        thresh   = beat_len / 4.0 + 5.0
-        if not (gap_before > thresh and gap_after > thresh):
-            continue
-        if gap_before > beat_len * 1.5 or gap_after > beat_len * 1.5:
-            continue
-        ps = _key_side(all_note_hits[i - 1].key_used)
-        cs = _key_side(all_note_hits[i].key_used)
-        ns = _key_side(all_note_hits[i + 1].key_used)
-        if ps != "LR" and cs != "LR":  # A→B
-            total += 1
-            if ps != cs: alts += 1
-        if cs != "LR" and ns != "LR":  # B→C
-            total += 1
-            if cs != ns: alts += 1
-    return alts / max(1, total), total
-
-
-def _compute_finger_alt(phrases) -> Tuple[float, float]:
-    """
-    DDKK-compatible metrics: finger alternation within Don/Kat note type pairs.
-    Returns (don_finger_alt, kat_finger_alt).
-    """
-    dd_alts = dd_pairs = kk_alts = kk_pairs = 0
-    for phrase in phrases:
-        for i in range(1, len(phrase)):
-            cur  = phrase[i]
-            prev = phrase[i - 1]
-            if (cur.note.kind == NOTE_DON and _is_don_key(cur.key_used) and
-                    prev.note.kind == NOTE_DON and _is_don_key(prev.key_used)):
-                dd_pairs += 1
-                if (cur.key_used & (KEY_M1 | KEY_K1)) != (prev.key_used & (KEY_M1 | KEY_K1)):
-                    dd_alts += 1
-            elif (cur.note.kind == NOTE_KAT and _is_kat_key(cur.key_used) and
-                  prev.note.kind == NOTE_KAT and _is_kat_key(prev.key_used)):
-                kk_pairs += 1
-                if (cur.key_used & (KEY_M2 | KEY_K2)) != (prev.key_used & (KEY_M2 | KEY_K2)):
-                    kk_alts += 1
-    return dd_alts / max(1, dd_pairs), kk_alts / max(1, kk_pairs)
-
-
-def _compute_kat_alt(phrases) -> float:
-    """K-K alternation rate within phrases (display metric)."""
-    alts = pairs = 0
-    for phrase in phrases:
-        kat_phrase = [r for r in phrase
-                      if r.note.kind == NOTE_KAT and _is_kat_key(r.key_used)]
-        for i in range(1, len(kat_phrase)):
-            ps = _key_side(kat_phrase[i - 1].key_used)
-            cs = _key_side(kat_phrase[i].key_used)
-            if ps != "LR" and cs != "LR":
-                pairs += 1
-                if ps != cs: alts += 1
-    return alts / max(1, pairs)
-
-
-def _classify_playstyle(global_alt_rate, don_stream_rate, don_stream_tot,
-                        don_balance, enough_phrases, phrase_start_alt_rate,
-                        kat_alt_rate) -> Tuple[str, str]:
-    """
-    Map numeric metrics to a playstyle name and human-readable notes string.
-
-    Signals used:
-      global_alt_rate       – L-R rhythm across consecutive notes within phrases
-      don_stream_rate       – alternation on adjacent D-D pairs within phrases
-      don_balance           – how evenly both Don keys are used
-      phrase_start_alt_rate – do consecutive phrases start on alternating hands?
-    """
-    balanced = don_balance >= 0.25
-    is_full_alt = (don_stream_rate >= 0.88 and global_alt_rate >= 0.80 and balanced
-                   and (not enough_phrases or phrase_start_alt_rate >= 0.65))
-    is_roll     = (don_stream_rate >= 0.75 and global_alt_rate < 0.75
-                   and don_stream_tot >= 20)
-
-    if is_full_alt:
-        name  = "Full-Alt"
-        notes = f"Alternates {global_alt_rate*100:.0f}% globally."
-    elif is_roll:
-        name  = "Roll"
-        notes = f"Rolling — alts Don streams but global rhythm only {global_alt_rate*100:.0f}%."
-    elif global_alt_rate >= 0.52 or don_stream_rate >= 0.52:
-        name = "Semi-Alt"
-        if enough_phrases and phrase_start_alt_rate < 0.4:
-            notes = f"Alternates {global_alt_rate*100:.0f}% within phrases but resets at phrase starts."
-        else:
-            notes = f"Alternates {global_alt_rate*100:.0f}% — mixes alt with singletap."
-    elif global_alt_rate >= 0.25 or don_stream_rate >= 0.25:
-        name  = "Singletap"
-        notes = f"Alternates {global_alt_rate*100:.0f}% globally — mostly singletapping."
-    else:
-        name  = "Roll"
-        notes = f"Very low alternation ({global_alt_rate*100:.0f}%) — rolling or no pattern."
-
-    notes += f"  Kat: {kat_alt_rate*100:.0f}%.  Don balance: {don_balance*100:.0f}%."
-    return name, notes
-
-
-# ---------------------------------------------------------------------------
-# Playstyle detection — main entry
-# ---------------------------------------------------------------------------
-
-def _detect_playstyle(results: List[NoteResult], beatmap: BeatmapInfo) -> PlaystyleInfo:
-    """Analyze the key sequence to determine playstyle."""
-    hits = [r for r in results if not r.is_miss and r.key_used != 0]
-    if len(hits) < 10:
-        return PlaystyleInfo("Unknown", 0, 0.5, [], "Unknown", "Not enough data")
-
-    m1_don = sum(1 for r in hits if r.note.kind == NOTE_DON and (r.key_used & KEY_M1))
-    k1_don = sum(1 for r in hits if r.note.kind == NOTE_DON and (r.key_used & KEY_K1))
-    m2_kat = sum(1 for r in hits if r.note.kind == NOTE_KAT and (r.key_used & KEY_M2))
-    k2_kat = sum(1 for r in hits if r.note.kind == NOTE_KAT and (r.key_used & KEY_K2))
-
-    all_note_hits = sorted(
-        [r for r in hits if r.note.kind in (NOTE_DON, NOTE_KAT)
-         and (_is_don_key(r.key_used) or _is_kat_key(r.key_used))],
-        key=lambda r: r.note.time
-    )
-    phrases = _split_into_phrases(all_note_hits, beatmap)
-
-    left_count, right_count = _count_sides(all_note_hits)
-
-    global_alt_rate, _, _, double_taps        = _compute_global_alt(phrases)
-    don_stream_rate, _, don_stream_tot        = _compute_don_stream_alt(phrases)
-    phrase_alt_L_rate, phrase_alt_R_rate, \
-        pair_results, enough_phrases          = _compute_phrase_alt_rates(
-                                                    phrases, all_note_hits, beatmap)
-    bridge_alt_rate, bridge_pair_count        = _compute_bridge_alt(all_note_hits, beatmap)
-    don_finger_alt, kat_finger_alt            = _compute_finger_alt(phrases)
-    kat_alt_rate                              = _compute_kat_alt(phrases)
-
-    phrase_alt_best, phrase_alt_worst, \
-        phrase_alt_sections                   = _rolling_phrase_alt(pair_results)
-
-    # Combined Full-Alt %: min of both buckets
-    if phrase_alt_L_rate is not None and phrase_alt_R_rate is not None:
-        phrase_start_alt_rate = min(phrase_alt_L_rate, phrase_alt_R_rate)
-    elif phrase_alt_L_rate is not None:
-        phrase_start_alt_rate = phrase_alt_L_rate
-    elif phrase_alt_R_rate is not None:
-        phrase_start_alt_rate = phrase_alt_R_rate
-    else:
-        phrase_start_alt_rate = 0.5
-
-    don_balance = min(m1_don, k1_don) / max(1, m1_don + k1_don)
-    total_sided = left_count + right_count
-    left_bias   = left_count / total_sided if total_sided > 0 else 0.5
-
-    name, notes = _classify_playstyle(
-        global_alt_rate, don_stream_rate, don_stream_tot,
-        don_balance, enough_phrases, phrase_start_alt_rate,
-        kat_alt_rate,
-    )
-
-    return PlaystyleInfo(name, global_alt_rate, left_bias, double_taps, "KDDK", notes,
-                         don_finger_alt=don_finger_alt,
-                         kat_finger_alt=kat_finger_alt,
-                         primary_don="M1" if m1_don >= k1_don else "K1",
-                         primary_kat="K2" if k2_kat >= m2_kat else "M2",
-                         phrase_start_alt_rate=phrase_start_alt_rate,
-                         phrase_alt_L_rate=phrase_alt_L_rate if phrase_alt_L_rate is not None else 0.5,
-                         phrase_alt_R_rate=phrase_alt_R_rate if phrase_alt_R_rate is not None else 0.5,
-                         phrase_alt_best=phrase_alt_best,
-                         phrase_alt_worst=phrase_alt_worst,
-                         phrase_alt_sections=phrase_alt_sections,
-                         phrase_count=len(phrases),
-                         bridge_alt_rate=bridge_alt_rate,
-                         bridge_pair_count=bridge_pair_count)
-
-
-# ---------------------------------------------------------------------------
-# Problem detection
-# ---------------------------------------------------------------------------
-
-def _find_problems(results: List[NoteResult], beatmap: BeatmapInfo,
-                   playstyle: PlaystyleInfo, ur: float, mean_offset: float) -> List[ProblemSection]:
+def _find_problems(results: List[NoteResult], ur: float, mean_offset: float) -> List[ProblemSection]:
     problems = []
 
     # 1. Miss clusters (2+ misses within 4 seconds)
@@ -630,7 +246,7 @@ def _find_problems(results: List[NoteResult], beatmap: BeatmapInfo,
             end = cluster[-1].note.time
             if not any(p.start_ms == start for p in problems):
                 problems.append(ProblemSection(
-                    start, end, "miss_cluster",
+                    start, end, "hundred_cluster",
                     f"{len(cluster)} 100s in {(end-start)/1000:.1f}s - timing issues",
                     0.5
                 ))
@@ -668,15 +284,6 @@ def _find_problems(results: List[NoteResult], beatmap: BeatmapInfo,
             f"Consistently hitting {direction} by {abs(mean_offset):.1f}ms avg",
             min(1.0, abs(mean_offset) / 30.0)
         ))
-
-    # 5. Double-taps for full-alt players
-    if playstyle.name in ("Full-Alt", "Semi-Alt") and playstyle.double_taps:
-        for t in playstyle.double_taps:
-            problems.append(ProblemSection(
-                t, t + 200, "double_tap",
-                f"Alt break (double-tap) at {t/1000:.2f}s",
-                0.4
-            ))
 
     # Sort by time
     problems.sort(key=lambda p: p.start_ms)
@@ -729,8 +336,7 @@ def analyze(replay: OsrReplay, beatmap: BeatmapInfo) -> AnalysisResult:
     ur, mean_offset = _compute_ur(results)
     local_ur = _compute_local_ur(results)
     early_rate = sum(1 for r in results if r.is_great and r.offset < 0) / max(1, len([r for r in results if r.is_great]))
-    playstyle = _detect_playstyle(results, beatmap)
-    problems = _find_problems(results, beatmap, playstyle, ur, mean_offset)
+    problems = _find_problems(results, ur, mean_offset)
     section_stats = _compute_section_stats(results, beatmap)
 
     # Corrected UR: subtract frame-quantization noise (~4.8ms sd @ 60fps) in quadrature
@@ -746,7 +352,6 @@ def analyze(replay: OsrReplay, beatmap: BeatmapInfo) -> AnalysisResult:
         mean_offset=mean_offset,
         early_rate=early_rate,
         local_ur=local_ur,
-        playstyle=playstyle,
         problems=problems,
         section_stats=section_stats,
     )
@@ -754,62 +359,8 @@ def analyze(replay: OsrReplay, beatmap: BeatmapInfo) -> AnalysisResult:
 
 def analyze_portable(replay: OsrReplay) -> AnalysisResult:
     """
-    Analyze a replay without a beatmap (portable mode).
-    Only playstyle metrics are available; UR, patterns and note results are empty.
-    Note type (Don/Kat) is inferred from the key bits instead of the beatmap.
+    A replay without its beatmap (portable mode): nothing is judged. The viewer
+    still shows the key presses (Key Overlay, key usage).
     """
-    from osu_parser import NullBeatmap
-
-    ALL_KEYS = KEY_M1 | KEY_M2 | KEY_K1 | KEY_K2
-
-    # Build minimal mock NoteResult objects from raw key-press events.
-    # We only need: note.kind, note.time, hit_time, key_used, is_miss.
-    @dataclass
-    class _MockNote:
-        time: int
-        kind: str
-
-    @dataclass
-    class _MockResult:
-        note: object
-        hit_time: int
-        key_used: int
-        result: str = HIT_300
-        offset: float = 0.0
-        note_index: int = 0
-        @property
-        def is_miss(self):  return False
-        @property
-        def is_great(self): return True
-        @property
-        def is_good(self):  return False
-
-    mock_results = []
-    for e in replay.hit_events:
-        k = e.new_keys & ALL_KEYS
-        if not k:
-            continue
-        is_don = bool(k & DON_MASK) and not bool(k & KAT_MASK)
-        is_kat = bool(k & KAT_MASK) and not bool(k & DON_MASK)
-        if not (is_don or is_kat):
-            continue
-        kind = NOTE_DON if is_don else NOTE_KAT
-        mock_results.append(_MockResult(
-            note=_MockNote(time=e.t, kind=kind),
-            hit_time=e.t,
-            key_used=k,
-        ))
-
-    playstyle = _detect_playstyle(mock_results, NullBeatmap())
-
-    return AnalysisResult(
-        note_results=[],
-        ur=0.0,
-        ur_corrected=0.0,
-        mean_offset=0.0,
-        early_rate=0.0,
-        local_ur=[],
-        playstyle=playstyle,
-        problems=[],
-        section_stats=[],
-    )
+    return AnalysisResult(note_results=[], ur=0.0, ur_corrected=0.0, mean_offset=0.0, early_rate=0.0,
+                          local_ur=[], problems=[], section_stats=[])
