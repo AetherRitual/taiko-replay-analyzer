@@ -1,9 +1,28 @@
 """Player profile system — stores per-player replay stats across sessions."""
+import hashlib
 import json
 import math
+import sqlite3
+import zlib
+from contextlib import contextmanager
+from dataclasses import dataclass
 import datetime
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
+
+import analyzer
+import classifier
+import osr_parser
+import osu_parser
+import pattern_reader
+import pattern_stats
+from classifier import PlaystyleProfile, ProfileCounts, main_style, profile_from_dict, profile_to_dict
+from osr_parser import parse_osr
+from osu_parser import parse_osu
+from pattern_reader import NoteRecord, read_patterns
+from pattern_stats import PatternCounts, PatternStats, stats_from_dict, stats_to_dict
+from problems import off_style
 
 if sys.platform == "win32":
     import os
@@ -11,89 +30,178 @@ if sys.platform == "win32":
 else:
     PROFILE_DIR = Path.home() / ".local" / "share" / "taiko-replay-analyzer" / "profiles"
 
+# BPM charts leave out effective BPMs outside this range: gimmick timing, not a playable speed
+MIN_CHART_BPM = 10
+MAX_CHART_BPM = 500
+
+# Playstyle profiles (spec §4/§5): one JSON per player, built from a batch of replays.
+# Kept apart from PROFILE_DIR so peers don't need an app profile.
+PLAYSTYLE_DIR = PROFILE_DIR.parent / "playstyle"
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS profiles (
+    name    TEXT PRIMARY KEY,
+    layout  TEXT NOT NULL DEFAULT 'KDDK',
+    created TEXT NOT NULL,
+    since   TEXT NOT NULL DEFAULT ''   -- playstyle data uses replays from this date on ('' = all)
+);
+CREATE TABLE IF NOT EXISTS aliases (
+    alias   TEXT PRIMARY KEY COLLATE NOCASE,
+    profile TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE IF NOT EXISTS replays (
+    profile    TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE ON UPDATE CASCADE,
+    replay_md5 TEXT NOT NULL,
+    date       TEXT NOT NULL DEFAULT '',
+    record     TEXT NOT NULL,          -- the replay record as JSON
+    PRIMARY KEY (profile, replay_md5)
+);
+"""
+
+
+def _lean(record: dict) -> dict:
+    """A record without what's no longer used (the old classifier's playstyle)."""
+    return {k: v for k, v in record.items() if k != "playstyle"}
+
 
 class ProfileManager:
+    """
+    Player profiles in one SQLite database (PROFILE_DIR/profiles.db): a name,
+    other usernames (aliases) and the replay records. Profiles are handed out
+    as dicts; "replays" is only filled when asked for. Every call uses its own
+    connection, so background jobs can save while the app reads.
+    """
+
     def __init__(self):
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        self.db_path = PROFILE_DIR / "profiles.db"
+        with self._db() as con:
+            con.executescript(_SCHEMA)
+            if "since" not in {c[1] for c in con.execute("PRAGMA table_info(profiles)")}:
+                con.execute("ALTER TABLE profiles ADD COLUMN since TEXT NOT NULL DEFAULT ''")
+        self._import_json_profiles()
 
-    # ------------------------------------------------------------------
-    # File helpers
-    # ------------------------------------------------------------------
-
-    def _profile_path(self, display_name: str) -> Path:
-        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in display_name)
-        return PROFILE_DIR / f"{safe}.json"
-
-    def _load(self, path: Path) -> dict | None:
+    @contextmanager
+    def _db(self):
+        con = sqlite3.connect(self.db_path, timeout=30)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["_path"] = path
-            return data
-        except Exception:
-            return None
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA journal_mode = WAL")
+            yield con
+            con.commit()
+        finally:
+            con.close()
 
-    def save(self, profile: dict) -> None:
-        path = profile.get("_path") or self._profile_path(profile["display_name"])
-        profile["_path"] = path
-        out = {k: v for k, v in profile.items() if not k.startswith("_")}
-        path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+    def _import_json_profiles(self) -> None:
+        """Profiles from before the database (one JSON file each) are imported once, then moved to json-backup/."""
+        old = sorted(PROFILE_DIR.glob("*.json"))
+        if not old:
+            return
+        backup = PROFILE_DIR / "json-backup"
+        backup.mkdir(exist_ok=True)
+        for path in old:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            name = data["display_name"]
+            with self._db() as con:
+                con.execute("INSERT OR IGNORE INTO profiles (name, layout, created) VALUES (?, ?, ?)",
+                            (name, data.get("layout", "KDDK"), data.get("created", "")))
+                con.executemany("INSERT OR IGNORE INTO aliases VALUES (?, ?)",
+                                [(a, name) for a in data.get("aliases", [name])])
+                con.executemany("INSERT OR IGNORE INTO replays VALUES (?, ?, ?, ?)",
+                                [(name, r.get("replay_md5", ""), r.get("date", ""), json.dumps(_lean(r)))
+                                 for r in data.get("replays", [])])
+            path.rename(backup / path.name)
 
     # ------------------------------------------------------------------
     # Lookup
     # ------------------------------------------------------------------
 
-    def find_profile(self, player_name: str) -> dict | None:
-        """Return profile whose display_name or any alias matches player_name (case-insensitive)."""
-        needle = player_name.lower()
-        for p in sorted(PROFILE_DIR.glob("*.json")):
-            data = self._load(p)
-            if data and needle in [a.lower() for a in data.get("aliases", [])]:
-                return data
-        return None
+    def _profile(self, con, name: str, with_replays: bool) -> dict:
+        layout, created, since = con.execute("SELECT layout, created, since FROM profiles WHERE name = ?",
+                                             (name,)).fetchone()
+        aliases = [a for (a,) in con.execute("SELECT alias FROM aliases WHERE profile = ? ORDER BY rowid", (name,))]
+        out = {"display_name": name, "aliases": aliases, "layout": layout, "created": created, "since": since}
+        if with_replays:
+            out["replays"] = [json.loads(r) for (r,) in con.execute(
+                "SELECT record FROM replays WHERE profile = ? ORDER BY rowid", (name,))]
+            out["replay_count"] = len(out["replays"])
+        else:
+            out["replay_count"] = con.execute("SELECT COUNT(*) FROM replays WHERE profile = ?", (name,)).fetchone()[0]
+        return out
+
+    def find_profile(self, player_name: str, with_replays: bool = True) -> dict | None:
+        """The profile whose name or any alias is player_name (any case); its replays only if asked for."""
+        with self._db() as con:
+            row = con.execute("SELECT profile FROM aliases WHERE alias = ?", (player_name,)).fetchone()
+            return self._profile(con, row[0], with_replays) if row else None
 
     def list_profiles(self) -> list[dict]:
-        result = []
-        for p in sorted(PROFILE_DIR.glob("*.json")):
-            data = self._load(p)
-            if data:
-                result.append(data)
-        return result
+        """Every profile with its replay_count (no replays), by name."""
+        with self._db() as con:
+            names = [n for (n,) in con.execute("SELECT name FROM profiles ORDER BY name COLLATE NOCASE")]
+            return [self._profile(con, n, False) for n in names]
+
+    def replay_md5s(self) -> set[str]:
+        """Every replay saved in any profile."""
+        with self._db() as con:
+            return {m for (m,) in con.execute("SELECT replay_md5 FROM replays")}
 
     # ------------------------------------------------------------------
     # Create / modify
     # ------------------------------------------------------------------
 
     def create_profile(self, display_name: str, layout: str = "KDDK") -> dict:
-        profile = {
-            "display_name": display_name,
-            "aliases": [display_name],
-            "layout": layout,
-            "created": datetime.date.today().isoformat(),
-            "replays": [],
-        }
-        self.save(profile)
-        print(f"  Profile created: {PROFILE_DIR / (profile['_path'].name)}")
-        return profile
+        with self._db() as con:
+            con.execute("INSERT INTO profiles (name, layout, created) VALUES (?, ?, ?)",
+                        (display_name, layout, datetime.date.today().isoformat()))
+            con.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?)", (display_name, display_name))
+        return self.find_profile(display_name)
 
     def add_alias(self, profile: dict, alias: str) -> None:
-        if alias not in profile["aliases"]:
-            profile["aliases"].append(alias)
-            self.save(profile)
-            print(f"  Added alias '{alias}' to profile '{profile['display_name']}'")
+        if alias.lower() in (a.lower() for a in profile["aliases"]):
+            return
+        with self._db() as con:
+            con.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?)", (alias, profile["display_name"]))
+        profile["aliases"].append(alias)
+
+    def set_since(self, profile: dict, since: str) -> None:
+        """Playstyle data is built from replays played on or after since (YYYY-MM-DD, '' = all)."""
+        with self._db() as con:
+            con.execute("UPDATE profiles SET since = ? WHERE name = ?", (since, profile["display_name"]))
+        profile["since"] = since
 
     def delete_profile(self, profile: dict) -> None:
-        path = profile.get("_path") or self._profile_path(profile["display_name"])
-        if path.exists():
-            path.unlink()
+        with self._db() as con:
+            con.execute("DELETE FROM profiles WHERE name = ?", (profile["display_name"],))
 
     def add_replay(self, profile: dict, record: dict) -> bool:
-        """Append record to profile; return False if already present (by replay_md5)."""
-        md5 = record.get("replay_md5", "")
-        if md5 and any(r.get("replay_md5") == md5 for r in profile["replays"]):
-            return False
-        profile["replays"].append(record)
-        self.save(profile)
-        return True
+        """Save record to the profile; False if it's already there (by replay_md5)."""
+        with self._db() as con:
+            cur = con.execute("INSERT OR IGNORE INTO replays VALUES (?, ?, ?, ?)",
+                              (profile["display_name"], record.get("replay_md5", ""), record.get("date", ""),
+                               json.dumps(record)))
+        added = cur.rowcount == 1
+        if added:
+            if "replays" in profile:
+                profile["replays"].append(record)
+            profile["replay_count"] = profile.get("replay_count", 0) + 1
+        return added
+
+    def remove_replay(self, profile: dict, replay_md5: str) -> bool:
+        """Take a replay out of the profile (the .osr file stays); False if it wasn't there."""
+        with self._db() as con:
+            cur = con.execute("DELETE FROM replays WHERE profile = ? AND replay_md5 = ?",
+                              (profile["display_name"], replay_md5))
+        removed = cur.rowcount == 1
+        if removed:
+            if "replays" in profile:
+                profile["replays"] = [r for r in profile["replays"] if r.get("replay_md5") != replay_md5]
+            profile["replay_count"] = max(0, profile.get("replay_count", 1) - 1)
+        return removed
 
     # ------------------------------------------------------------------
     # Build a replay record from parsed objects
@@ -102,7 +210,6 @@ class ProfileManager:
     def build_record(self, replay, beatmap, analysis,
                      osr_path=None, osu_path=None) -> dict:
         from osu_parser import NOTE_DON, NOTE_KAT
-        from osr_parser import KEY_M1, KEY_M2, KEY_K1, KEY_K2
 
         mod_rate = replay.mod_rate   # 1.5 for DT, 0.75 for HT, 1.0 otherwise
 
@@ -112,6 +219,8 @@ class ProfileManager:
         buckets: dict = {}
         for r in notes:
             raw_bpm = beatmap.bpm_at(r.note.time)
+            if not math.isfinite(raw_bpm):
+                continue   # gimmick timing (beat length ~0): no meaningful BPM
             eff_bpm = round(raw_bpm * mod_rate / 10) * 10
             if eff_bpm not in buckets:
                 buckets[eff_bpm] = {"n300": 0, "n100": 0, "nmiss": 0}
@@ -133,59 +242,10 @@ class ProfileManager:
         od     = getattr(beatmap, "od", 5.0)
         weight = round(max(0.1, od / 10.0), 3)   # 0.0–1.0
 
-        # Pattern summary (top/worst 20 patterns for cross-replay aggregation)
-        try:
-            from pattern_analysis import compute_pattern_stats
-            all_pats = compute_pattern_stats(analysis, beatmap, mod_rate=mod_rate)
-            # Store serialisable subset
-            patterns = [
-                {"pattern":        list(p["pattern"]),
-                 "count":          p["count"],
-                 "n300":           p["n300"], "n100": p["n100"], "nmiss": p["nmiss"],
-                 "avg_bpm":        round(p["avg_bpm"], 1),
-                 "divisor":        p["divisor"],
-                 "div_label":      p["div_label"],
-                 "worst_lead":     list(p["worst_lead"]) if p["worst_lead"] else None,
-                 "worst_lead_acc": round(p["worst_lead_acc"], 2)}
-                for p in all_pats[:40]   # worst 40 (already sorted worst-first)
-            ]
-        except Exception:
-            patterns = []
-
-        # Playstyle
-        ps = analysis.playstyle
-        key_counts = {"M1": 0, "M2": 0, "K1": 0, "K2": 0}
-        for r in analysis.note_results:
-            if r.key_used & KEY_M1: key_counts["M1"] += 1
-            if r.key_used & KEY_M2: key_counts["M2"] += 1
-            if r.key_used & KEY_K1: key_counts["K1"] += 1
-            if r.key_used & KEY_K2: key_counts["K2"] += 1
-
-        playstyle = {
-            "name":                  ps.name,
-            "alt_rate":              round(ps.alt_rate, 4),
-            "left_bias":             round(ps.left_bias, 4),
-            "double_tap_count":      len(ps.double_taps),
-            "layout":                ps.layout,
-            "key_counts":            key_counts,
-            "don_finger_alt":        round(ps.don_finger_alt, 4),
-            "kat_finger_alt":        round(ps.kat_finger_alt, 4),
-            "primary_don":           ps.primary_don,
-            "primary_kat":           ps.primary_kat,
-            "phrase_start_alt_rate": round(ps.phrase_start_alt_rate, 4),
-            "phrase_alt_L_rate":     round(ps.phrase_alt_L_rate, 4),
-            "phrase_alt_R_rate":     round(ps.phrase_alt_R_rate, 4),
-            "phrase_alt_best":       round(ps.phrase_alt_best, 4),
-            "phrase_alt_worst":      round(ps.phrase_alt_worst, 4),
-            "phrase_count":          ps.phrase_count,
-            "bridge_alt_rate":       round(ps.bridge_alt_rate, 4),
-            "bridge_pair_count":     ps.bridge_pair_count,
-        }
-
         # Replay date from Windows FILETIME
         try:
             unix_ts  = (replay.timestamp - 621_355_968_000_000_000) / 10_000_000
-            date_str = datetime.datetime.utcfromtimestamp(unix_ts).strftime("%Y-%m-%d")
+            date_str = datetime.datetime.fromtimestamp(unix_ts, datetime.UTC).strftime("%Y-%m-%d")
         except Exception:
             date_str = "unknown"
 
@@ -206,8 +266,6 @@ class ProfileManager:
             "mean_offset":   round(analysis.mean_offset, 2),
             "bpm_acc":       bpm_acc,
             "diff_weight":   weight,
-            "patterns":      patterns,
-            "playstyle":     playstyle,
         }
         if osr_path:
             record["osr_path"] = str(osr_path)
@@ -234,6 +292,8 @@ class ProfileManager:
             w = max(0.1, rep.get("diff_weight", 0.5))
             for b in rep.get("bpm_acc", []):
                 bpm = b["bpm"]
+                if not MIN_CHART_BPM <= bpm <= MAX_CHART_BPM:
+                    continue
                 if bpm not in merged:
                     merged[bpm] = {"w_n300": 0.0, "w_n100": 0.0,
                                    "w_nmiss": 0.0, "w_total": 0.0}
@@ -263,200 +323,249 @@ class ProfileManager:
             })
         return result
 
-    def aggregated_patterns(self, profile: dict, min_count: int = 5) -> list:
-        """Merge 4-note pattern stats across all stored replays, preserving lead-in data."""
-        from pattern_analysis import aggregate_patterns
-        all_lists = [rep.get("patterns", []) for rep in profile.get("replays", [])]
-        converted = []
-        for pat_list in all_lists:
-            converted.append([
-                {**p,
-                 "pattern":        tuple(p["pattern"]),
-                 "delta":          0.0,
-                 "ur":             0.0,
-                 "worst_lead":     tuple(p["worst_lead"]) if p.get("worst_lead") else None,
-                 "worst_lead_acc": p.get("worst_lead_acc", 100.0)}
-                for p in pat_list
-            ])
-        return aggregate_patterns(converted, min_count=min_count)
 
-    def ur_trend(self, profile: dict, last_n: int = 20) -> list[dict]:
-        """Return the last N replays sorted by date with UR values."""
-        reps = sorted(profile.get("replays", []), key=lambda r: r.get("date", ""))
-        return reps[-last_n:]
+# ---------------------------------------------------------------------------
+# Playstyle profiles — stored baselines and peers (spec §5.2)
+# ---------------------------------------------------------------------------
 
-    def acc_trend(self, profile: dict, last_n: int = 20) -> list[dict]:
-        reps = sorted(profile.get("replays", []), key=lambda r: r.get("date", ""))
-        return reps[-last_n:]
+@dataclass(frozen=True)
+class StoredPlaystyle:
+    player: str
+    built: str                   # ISO date
+    replay_styles: dict[str, str | None]  # replay md5 → that replay's own main style
+    profile: PlaystyleProfile
+    patterns: PatternStats | None  # §8.1; None in profiles stored before it existed
+    off_style: frozenset[str]    # replay md5s that are off-style against this profile (§5.5)
+    history: tuple["PeriodStats", ...] = ()   # the same per half-year, oldest first
 
-    def aggregated_playstyle(self, profile: dict) -> dict | None:
-        """
-        Aggregate playstyle stats across all stored replays.
-        Returns a summary dict or None if no playstyle data present.
-        """
-        reps  = [r for r in profile.get("replays", []) if r.get("playstyle")]
-        if not reps:
-            return None
-
-        chrono = sorted(reps, key=lambda r: r.get("date", ""))
-
-        name_counts: dict = {}
-        alt_rates        = []
-        left_biases      = []
-        dt_counts        = []
-        key_totals       = {"M1": 0, "M2": 0, "K1": 0, "K2": 0}
-        don_finger_alts  = []
-        kat_finger_alts  = []
-        phrase_alt_rates = []
-
-        for rep in reps:
-            ps = rep["playstyle"]
-            name_counts[ps["name"]] = name_counts.get(ps["name"], 0) + 1
-            alt_rates.append(ps["alt_rate"])
-            left_biases.append(ps["left_bias"])
-            dt_counts.append(ps.get("double_tap_count", 0))
-            for k in key_totals:
-                key_totals[k] += ps.get("key_counts", {}).get(k, 0)
-            if "don_finger_alt" in ps:
-                don_finger_alts.append(ps["don_finger_alt"])
-            if "kat_finger_alt" in ps:
-                kat_finger_alts.append(ps["kat_finger_alt"])
-            # Only include replays with enough phrases for a reliable reading
-            if ps.get("phrase_count", 0) >= 4:
-                phrase_alt_rates.append(ps["phrase_start_alt_rate"])
+    @property
+    def replay_md5s(self) -> frozenset[str]:
+        """Replays the profile was built from."""
+        return frozenset(self.replay_styles)
 
 
-        dominant   = max(name_counts, key=name_counts.get)
-        total_keys = max(1, sum(key_totals.values()))
+HISTORY_MIN_REPLAYS = 10   # half-years with fewer replays are left out of the history
 
-        return {
-            "n_replays":          len(reps),
-            "dominant_name":      dominant,
-            "name_counts":        dict(sorted(name_counts.items(),
-                                              key=lambda x: -x[1])),
-            "avg_alt_rate":       sum(alt_rates)  / len(alt_rates),
-            "avg_left_bias":      sum(left_biases) / len(left_biases),
-            "avg_dt_count":       sum(dt_counts)  / len(dt_counts),
-            "key_fracs":          {k: v / total_keys for k, v in key_totals.items()},
-            # DDKK-specific aggregates
-            "avg_don_finger_alt": (sum(don_finger_alts) / len(don_finger_alts)
-                                   if don_finger_alts else None),
-            "avg_kat_finger_alt": (sum(kat_finger_alts) / len(kat_finger_alts)
-                                   if kat_finger_alts else None),
-            # Phrase-start alternation (KDDK only; null when not enough data)
-            "avg_phrase_start_alt_rate": (sum(phrase_alt_rates) / len(phrase_alt_rates)
-                                          if phrase_alt_rates else None),
-            "avg_phrase_alt_L_rate": (
-                sum(r["playstyle"].get("phrase_alt_L_rate", 0.5) for r in reps
-                    if r["playstyle"].get("phrase_count", 0) >= 4)
-                / max(1, sum(1 for r in reps if r["playstyle"].get("phrase_count", 0) >= 4))
-                if phrase_alt_rates else None),
-            "avg_phrase_alt_R_rate": (
-                sum(r["playstyle"].get("phrase_alt_R_rate", 0.5) for r in reps
-                    if r["playstyle"].get("phrase_count", 0) >= 4)
-                / max(1, sum(1 for r in reps if r["playstyle"].get("phrase_count", 0) >= 4))
-                if phrase_alt_rates else None),
-            "avg_phrase_alt_best":  (sum(r["playstyle"].get("phrase_alt_best", 0)
-                                         for r in reps if r["playstyle"].get("phrase_count", 0) >= 4)
-                                     / max(1, sum(1 for r in reps
-                                                  if r["playstyle"].get("phrase_count", 0) >= 4))
-                                     if phrase_alt_rates else None),
-            "avg_phrase_alt_worst": (sum(r["playstyle"].get("phrase_alt_worst", 0)
-                                         for r in reps if r["playstyle"].get("phrase_count", 0) >= 4)
-                                     / max(1, sum(1 for r in reps
-                                                  if r["playstyle"].get("phrase_count", 0) >= 4))
-                                     if phrase_alt_rates else None),
-            # chronological series for trend charts
-            "alt_rate_series":           [r["playstyle"]["alt_rate"]  for r in chrono],
-            "left_bias_series":          [r["playstyle"]["left_bias"] for r in chrono],
-            "don_finger_alt_series":     [r["playstyle"].get("don_finger_alt", 0)
-                                          for r in chrono],
-            "kat_finger_alt_series":     [r["playstyle"].get("kat_finger_alt", 0)
-                                          for r in chrono],
-            "phrase_start_alt_series":   [r["playstyle"].get("phrase_start_alt_rate", 0.5)
-                                          for r in chrono
-                                          if r["playstyle"].get("phrase_count", 0) >= 4],
-            "phrase_alt_L_series":       [r["playstyle"].get("phrase_alt_L_rate", 0.5)
-                                          for r in chrono
-                                          if r["playstyle"].get("phrase_count", 0) >= 4],
-            "phrase_alt_R_series":       [r["playstyle"].get("phrase_alt_R_rate", 0.5)
-                                          for r in chrono
-                                          if r["playstyle"].get("phrase_count", 0) >= 4],
-        }
+
+@dataclass(frozen=True)
+class PeriodStats:
+    """A player's playstyle profile and pattern stats over the replays of one half-year."""
+    period: str                  # "2024 H1"
+    replays: int
+    profile: PlaystyleProfile
+    patterns: PatternStats
+
+
+def period_of(date: str) -> str | None:
+    """The half-year of a YYYY-MM-DD date, e.g. "2024 H2"; None for anything else."""
+    if len(date) < 7 or not date[:4].isdigit() or not date[5:7].isdigit():
+        return None
+    return f"{date[:4]} H{1 if int(date[5:7]) <= 6 else 2}"
+
+
+def _playstyle_path(player: str) -> Path:
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in player)
+    return PLAYSTYLE_DIR / f"{safe}.json"
 
 
 # ---------------------------------------------------------------------------
-# Terminal interaction helper (called from main.py)
+# Replay summaries — the per-replay counts a stored playstyle is merged from
 # ---------------------------------------------------------------------------
 
-def prompt_profile(replay, beatmap, analysis,
-                   osr_path=None, osu_path=None) -> dict | None:
-    """
-    Interactive terminal flow to find/create a player profile and save this replay.
-    Returns the profile dict (with _path set) or None if the user skips.
-    """
-    pm = ProfileManager()
-    player = replay.player_name
-    profile = pm.find_profile(player)
+def _code_version() -> str:
+    """Fingerprint of the analysis code: summaries made by other code are made again."""
+    h = hashlib.sha1()
+    for mod in (analyzer, classifier, osr_parser, osu_parser, pattern_reader, pattern_stats):
+        h.update(Path(mod.__file__).read_bytes())
+    return h.hexdigest()[:16]
 
-    print()
-    if profile:
-        n = len(profile["replays"])
-        print(f"  Profile found: {profile['display_name']}  ({n} replay{'s' if n != 1 else ''} stored)")
-        ans = input("  Add this replay to profile? [Y/n]: ").strip().lower()
-        if ans == "n":
-            return profile          # return profile for viewer display, but don't save
 
-        record = pm.build_record(replay, beatmap, analysis,
-                                  osr_path=osr_path, osu_path=osu_path)
-        added  = pm.add_replay(profile, record)
-        if added:
-            print(f"  Saved. Profile now has {len(profile['replays'])} replay(s).")
-        else:
-            print("  This replay is already in the profile.")
-        return profile
+CODE_VERSION = _code_version()
 
-    else:
-        print(f"  No profile found for player: '{player}'")
-        existing = pm.list_profiles()
 
-        options = []
-        if existing:
-            print("  Existing profiles:")
-            for i, p in enumerate(existing):
-                aliases = ", ".join(p["aliases"])
-                n = len(p["replays"])
-                print(f"    [{i+1}] {p['display_name']}  (aliases: {aliases},  {n} replay(s))")
-            options_str = f"1–{len(existing)}, "
-        else:
-            options_str = ""
+@dataclass
+class ReplaySummary:
+    """One replay's playstyle counts (§4.2) and pattern counts (§8.1)."""
+    counts: ProfileCounts
+    patterns: PatternCounts
 
-        print(f"  [{len(existing)+1}] Create new profile for '{player}'")
-        print(f"  [s] Skip")
+    @classmethod
+    def of(cls, records: list[NoteRecord], mod_rate: float) -> "ReplaySummary":
+        return cls(ProfileCounts().add_replay(records, mod_rate), PatternCounts().add_replay(records, mod_rate))
 
-        ans = input(f"  Choice [{len(existing)+1}]: ").strip().lower()
 
-        if ans == "s":
-            return None
+class SummaryCache:
+    """Replay summaries by replay MD5, in PROFILE_DIR/../cache.db; summaries of older code don't count."""
 
-        # Numeric choice
+    def __init__(self):
+        self.path = PROFILE_DIR.parent / "cache.db"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as con:
+            con.execute("CREATE TABLE IF NOT EXISTS summaries "
+                        "(replay_md5 TEXT PRIMARY KEY, version TEXT NOT NULL, data BLOB NOT NULL)")
+
+    @contextmanager
+    def _db(self):
+        con = sqlite3.connect(self.path, timeout=30)
         try:
-            idx = int(ans) - 1
-        except ValueError:
-            idx = len(existing)   # default = create new
+            con.execute("PRAGMA journal_mode = WAL")
+            yield con
+            con.commit()
+        finally:
+            con.close()
 
-        if 0 <= idx < len(existing):
-            # Add as alias to existing profile
-            profile = existing[idx]
-            pm.add_alias(profile, player)
-        else:
-            # Create new profile — ask for layout
-            layout_ans = input("  Layout [KDDK/ddkk/kkdd, default KDDK]: ").strip().upper()
-            layout = layout_ans if layout_ans in ("KDDK", "DDKK", "KKDD") else "KDDK"
-            profile = pm.create_profile(player, layout=layout)
+    def get(self, replay_md5: str) -> ReplaySummary | None:
+        with self._db() as con:
+            row = con.execute("SELECT data FROM summaries WHERE replay_md5 = ? AND version = ?",
+                              (replay_md5, CODE_VERSION)).fetchone()
+        if row is None:
+            return None
+        d = json.loads(zlib.decompress(row[0]))
+        return ReplaySummary(ProfileCounts.from_dict(d["counts"]), PatternCounts.from_dict(d["patterns"]))
 
-        record = pm.build_record(replay, beatmap, analysis,
-                                  osr_path=osr_path, osu_path=osu_path)
-        pm.add_replay(profile, record)
-        print(f"  Saved. Profile now has {len(profile['replays'])} replay(s).")
-        return profile
+    def has(self, replay_md5s: Iterable[str]) -> set[str]:
+        """Which of these replays have a current summary."""
+        with self._db() as con:
+            done = {m for (m,) in con.execute("SELECT replay_md5 FROM summaries WHERE version = ?", (CODE_VERSION,))}
+        return done & set(replay_md5s)
+
+    def put(self, replay_md5: str, summary: ReplaySummary) -> None:
+        data = zlib.compress(json.dumps({"counts": summary.counts.to_dict(),
+                                         "patterns": summary.patterns.to_dict()}).encode())
+        with self._db() as con:
+            con.execute("INSERT OR REPLACE INTO summaries VALUES (?, ?, ?)", (replay_md5, CODE_VERSION, data))
+
+
+def playstyle_items(records: list[dict]) -> list:
+    """
+    (replay MD5, loader) for a profile's replays, for save_playstyle_from. A replay
+    already summarised is used even if its files are gone; one that isn't and has
+    no files is left out.
+    """
+    md5s = [r["replay_md5"] for r in records if r.get("replay_md5")]
+    cached = SummaryCache().has(md5s)
+    items = []
+    for r in records:
+        osr, osu = r.get("osr_path"), r.get("osu_path")
+        has_files = bool(osr and osu and Path(osr).exists() and Path(osu).exists())
+        if r.get("replay_md5") in cached or has_files:
+            items.append((r["replay_md5"], lambda osr=osr, osu=osu, ok=has_files: _read_run(osr, osu) if ok else None))
+    return items
+
+
+def _read_run(osr: str, osu: str):
+    replay = parse_osr(osr)
+    return read_patterns(replay, parse_osu(Path(osu))), replay.mod_rate
+
+
+def save_playstyle(
+    player: str,
+    replays: list[tuple[list[NoteRecord], float, str]],
+) -> tuple[StoredPlaystyle, Path]:
+    """
+    Build the player's playstyle profile and pattern stats (§8.1) from a batch of
+    replays and store them. Each item is (records, mod_rate, replay_md5). Each
+    replay's own main style is kept too, and which replays are off-style (§5.5), so
+    they can be marked in the replay list.
+    """
+    return save_playstyle_from(player, [(md5, lambda run=(recs, rate): run) for recs, rate, md5 in replays])
+
+
+def save_playstyle_from(
+    player: str,
+    replays: list[tuple[str, Callable[[], tuple[list[NoteRecord], float] | None]]],
+    progress: Callable[[int, int], None] | None = None,
+    dates: dict[str, str] | None = None,
+) -> tuple[StoredPlaystyle, Path]:
+    """
+    save_playstyle from replay MD5s and loaders: (md5, load), where load() reads
+    the replay as (records, mod_rate), or None if it can't. A replay summarised
+    before isn't read again (SummaryCache), so a rebuild after adding a few
+    replays only reads those. progress(done, total) is called per replay.
+    With dates (md5 → YYYY-MM-DD) the same is kept per half-year as history.
+    """
+    cache = SummaryCache()
+    total, patterns = ProfileCounts(), PatternCounts()
+    periods: dict[str, tuple[ProfileCounts, PatternCounts]] = {}
+    styles: dict[str, str | None] = {}
+    for i, (md5, load) in enumerate(replays):
+        if progress:
+            progress(i, len(replays))
+        summary = cache.get(md5)
+        if summary is None:
+            run = load()
+            if run is None:
+                continue
+            summary = ReplaySummary.of(*run)
+            cache.put(md5, summary)
+        total.merge(summary.counts)
+        patterns.merge(summary.patterns)
+        styles[md5] = main_style(summary.counts.profile())
+        if dates and (period := period_of(dates.get(md5, ""))):
+            counts, pats = periods.setdefault(period, (ProfileCounts(), PatternCounts()))
+            counts.merge(summary.counts)
+            pats.merge(summary.patterns)
+    profile = total.profile()
+    # Off-style needs the finished profile: a second, cheap pass over the summaries
+    off = {md5 for md5 in styles if off_style(cache.get(md5).counts.profile(), profile) is not None}
+    stored = StoredPlaystyle(
+        player        = player,
+        built         = datetime.date.today().isoformat(),
+        replay_styles = styles,
+        profile       = profile,
+        patterns      = patterns.stats(profile.non300_curve),
+        off_style     = frozenset(off),
+        history       = tuple(
+            PeriodStats(period, counts.n_replays, (pp := counts.profile()), pats.stats(pp.non300_curve))
+            for period, (counts, pats) in sorted(periods.items()) if counts.n_replays >= HISTORY_MIN_REPLAYS),
+    )
+    PLAYSTYLE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _playstyle_path(player)
+    path.write_text(json.dumps({
+        "player":        stored.player,
+        "built":         stored.built,
+        "replay_styles": dict(sorted(stored.replay_styles.items())),
+        "profile":       profile_to_dict(stored.profile),
+        "patterns":      stats_to_dict(stored.patterns),
+        "off_style":     sorted(stored.off_style),
+        "history":       [{"period": h.period, "replays": h.replays, "profile": profile_to_dict(h.profile),
+                           "patterns": stats_to_dict(h.patterns)} for h in stored.history],
+    }, indent=1), encoding="utf-8")
+    return stored, path
+
+
+def load_playstyles() -> dict[str, StoredPlaystyle]:
+    """All stored playstyle profiles, keyed by player name."""
+    out = {}
+    for path in sorted(PLAYSTYLE_DIR.glob("*.json")):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            out[d["player"]] = StoredPlaystyle(
+                d["player"], d["built"], d["replay_styles"], profile_from_dict(d["profile"]),
+                stats_from_dict(d["patterns"]) if "patterns" in d else None,
+                frozenset(d["off_style"]),
+                tuple(PeriodStats(h["period"], h["replays"], profile_from_dict(h["profile"]),
+                                  stats_from_dict(h["patterns"])) for h in d.get("history", [])),
+            )
+        except (OSError, ValueError, KeyError):
+            continue
+    return out
+
+
+def playstyle_for(player_name: str) -> tuple[StoredPlaystyle | None, dict[str, StoredPlaystyle]]:
+    """
+    (the player's stored playstyle or None, every other player's) — the player is
+    matched by any alias of their app profile, so renamed accounts still resolve.
+    """
+    app = ProfileManager().find_profile(player_name, with_replays=False)
+    aliases = {a.lower() for a in (app["aliases"] if app else [player_name])}
+    stored = load_playstyles()
+    own = next((e for name, e in stored.items() if name.lower() in aliases), None)
+    peers = {name: e for name, e in stored.items() if name.lower() not in aliases}
+    return own, peers
+
+
+def buildable_md5s(profile: dict) -> set[str]:
+    """The profile's replays a rebuild would use: from its start date on, with files or a summary."""
+    since = profile.get("since", "")
+    return {md5 for md5, _ in playstyle_items([r for r in profile.get("replays", []) if r.get("date", "") >= since])}

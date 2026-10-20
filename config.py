@@ -5,10 +5,20 @@ _CONFIG_PATH = Path(__file__).parent / "config.txt"
 
 _DEFAULTS = {
     "songs_folder": "",
+    "last_profile": "",
+    "replays_checked": "",
+    "examples_built": "",
+    "music_volume": "0.5",
+    "hit_volume": "0.3",
+    "scroll_speed": "1.5",
 }
 
 _COMMENTS = {
     "songs_folder": "Path to your osu! Songs folder",
+    "last_profile": "Profile the app opens with",
+    "replays_checked": "New replays in the osu! folders are looked for after this time (seconds since 1970)",
+    "examples_built": "1 once the example players (player profile replays/) have been set up",
+    "music_volume": "Replay viewer: song and hitsound volume (0–1), note scroll speed",
 }
 
 
@@ -40,7 +50,7 @@ def _profile_lines() -> list[str]:
         profiles = ProfileManager().list_profiles()
         if profiles:
             for p in sorted(profiles, key=lambda x: x["display_name"].lower()):
-                n = len(p.get("replays", []))
+                n = p["replay_count"]
                 lines.append(f"#   {p['display_name']:<24} ({n} replay{'s' if n != 1 else ''})")
         else:
             lines.append("#   (no profiles yet)")
@@ -72,6 +82,21 @@ def set(key: str, value: str) -> None:
     """Write a single key to the config file, preserving other keys."""
     data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
     data[key] = value
+    _write(data)
+
+
+def get_float(key: str) -> float:
+    """A number setting; its default if missing or not a number."""
+    try:
+        return float(get(key))
+    except ValueError:
+        return float(_DEFAULTS[key])
+
+
+def update(values: dict[str, str]) -> None:
+    """Write several keys at once, preserving the others."""
+    data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
+    data.update(values)
     _write(data)
 
 
