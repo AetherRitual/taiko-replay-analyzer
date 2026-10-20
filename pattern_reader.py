@@ -36,9 +36,9 @@ class Hand(str, Enum):
 
 
 class DensityBucket(str, Enum):
-    SLOW = "slow"   # 1/1, 1/2
-    MAIN = "main"   # 1/3, 1/4
-    FAST = "fast"   # 1/6, 1/8, finer
+    SLOW = "slow"   # not stream-linked to either neighbour
+    MAIN = "main"   # stream-linked, no linked gap under FAST_GAP_MS
+    FAST = "fast"   # stream-linked with real gap < FAST_GAP_MS
 
 
 class Layout(str, Enum):
@@ -76,8 +76,8 @@ class NoteRecord:
     is_big: bool
 
     # Rhythm
-    snapping: int           # divisor: 1 | 2 | 3 | 4 | 6 | 8 | ...
-    density_bucket: DensityBucket
+    snapping: int           # divisor: 1 | 2 | 3 | 4 | 6 | 8 | ...  (informational)
+    density_bucket: DensityBucket   # from stream links (§3.2), not snapping
 
     # Hit result
     hit_quality: str        # "300" | "100" | "miss"
@@ -103,29 +103,83 @@ class NoteRecord:
 # Snapping + density bucketing — §3.2
 # ---------------------------------------------------------------------------
 
-# Reuse the beat-snap implementation from pattern_analysis — it is correct.
-from pattern_analysis import _beat_snap, _gap_divisor  # noqa: E402
+# §4.6 thresholds, in real (rate-adjusted) milliseconds.
+ALWAYS_STREAM_GAP_MS = 85.0    # set from data: ~99% alt below this at every BPM
+NEVER_STREAM_GAP_MS  = 110.0   # set from data: ~50% alt and falling above this
+FAST_GAP_MS          = 50.0    # placeholder — no behavioural boundary in data yet
+
+_DIVISORS = [1, 2, 3, 4, 6, 8]
+
+
+def _beat_snap(note_time: float, tp_time: float, beat_len: float) -> int:
+    """
+    Return the coarsest divisor N such that the note lands on the 1/N beat grid,
+    using the beat phase relative to the active timing point.
+    """
+    if beat_len <= 0:
+        return 4
+    beat_phase = (note_time - tp_time) % beat_len
+    fraction   = beat_phase / beat_len          # 0.0 – <1.0
+    best_div, best_err = 1, float('inf')
+    for n in _DIVISORS:
+        snapped = round(fraction * n) / n
+        err     = abs(fraction - snapped)
+        if err < best_err - 1e-9:               # prefer coarser on tie
+            best_err = err
+            best_div = n
+    return best_div
+
+
+def _gap_divisor(gap_ms: float, beat_len: float) -> int:
+    """Divisor from the ratio of beat length to gap (cross-check for burst detection)."""
+    if gap_ms <= 0 or beat_len <= 0:
+        return 4
+    ratio = beat_len / gap_ms
+    return min(_DIVISORS, key=lambda d: abs(d - ratio))
+
 
 _SNAP_LABEL: dict[int, str] = {
     1: "1/1", 2: "1/2", 3: "1/3", 4: "1/4", 6: "1/6", 8: "1/8",
 }
-
-_SLOW_DIVISORS = frozenset({1, 2})
-_MAIN_DIVISORS = frozenset({3, 4})
-# 6, 8, and anything finer → fast
 
 
 def snap_label(divisor: int) -> str:
     return _SNAP_LABEL.get(divisor, f"1/{divisor}")
 
 
-def density_bucket(divisor: int) -> DensityBucket:
-    """Map a snapping divisor to its density bucket per §3.2."""
-    if divisor in _SLOW_DIVISORS:
+def _beat_grid_at(t: float, beatmap: "BeatmapInfo") -> tuple[float, float]:
+    """(timing point time, beat length) of the active uninherited timing point."""
+    tp = beatmap.timing_point_at(t)
+    if tp is not None:
+        return tp.time, tp.beat_len
+    raw_bpm = beatmap.bpm_at(t)
+    return 0.0, (60000.0 / raw_bpm if raw_bpm > 0 else 500.0)
+
+
+def is_stream_link(real_gap_ms: float, chart_gap_ms: float, beat_len: float) -> bool:
+    """
+    Whether two consecutive notes are played at stream speed per §3.2.
+
+    Outside the transition zone the real gap decides alone. Inside it, the chart
+    gap's snap decides: 1/3 or finer links, 1/2 or coarser does not.
+    """
+    if real_gap_ms <= ALWAYS_STREAM_GAP_MS:
+        return True
+    if real_gap_ms > NEVER_STREAM_GAP_MS:
+        return False
+    return _gap_divisor(chart_gap_ms, beat_len) >= 3
+
+
+def density_bucket(closest_linked_gap_ms: float | None) -> DensityBucket:
+    """
+    Map the real gap to a note's closest linked neighbour to its density bucket
+    per §3.2. None means the note is not linked to either neighbour.
+    """
+    if closest_linked_gap_ms is None:
         return DensityBucket.SLOW
-    if divisor in _MAIN_DIVISORS:
-        return DensityBucket.MAIN
-    return DensityBucket.FAST
+    if closest_linked_gap_ms < FAST_GAP_MS:
+        return DensityBucket.FAST
+    return DensityBucket.MAIN
 
 
 def _snapping_for_note(
@@ -141,16 +195,8 @@ def _snapping_for_note(
     or the gap to an adjacent note. Gap context is included unconditionally: for
     large gaps _gap_divisor returns 1, which never overrides a meaningful phase snap.
     """
-    tp = beatmap.timing_point_at(note_time)
-    if tp is not None:
-        beat_len   = tp.beat_len
-        phase_snap = _beat_snap(note_time, tp.time, beat_len)
-    else:
-        raw_bpm    = beatmap.bpm_at(note_time)
-        beat_len   = 60000.0 / raw_bpm if raw_bpm > 0 else 500.0
-        phase_snap = _beat_snap(note_time, 0.0, beat_len)
-
-    snaps = [phase_snap]
+    tp_time, beat_len = _beat_grid_at(note_time, beatmap)
+    snaps = [_beat_snap(note_time, tp_time, beat_len)]
     for gap in (prev_gap_ms, next_gap_ms):
         if gap is not None:
             snaps.append(_gap_divisor(gap, beat_len))
@@ -161,36 +207,23 @@ def _snapping_for_note(
 # Stream segmentation — §3.3
 # ---------------------------------------------------------------------------
 
-def _stream_gap_threshold(note_time: float, beatmap: "BeatmapInfo") -> float:
-    """Max allowed gap (ms) between consecutive notes inside a stream."""
-    bpm = beatmap.bpm_at(note_time)
-    if bpm > 0:
-        return 60000.0 / bpm / 4.0 + 5.0
-    return 155.0  # ~90 BPM fallback
-
-
-def segment_streams(note_times_ms: list[int], beatmap: "BeatmapInfo") -> list[list[int]]:
+def segment_streams(links: list[bool]) -> list[list[int]]:
     """
     Partition note indices into streams per §3.3.
 
-    Returns a list of streams, each stream being a list of note indices
-    (into note_times_ms) in order. Notes not in any stream are omitted.
+    links[i] says whether notes i and i+1 are a stream link (see is_stream_link),
+    so there are len(links) + 1 notes. Returns a list of streams, each a list of
+    note indices in order. Notes not in any stream are omitted.
     Minimum stream length: 3 notes.
     """
-    if len(note_times_ms) < 2:
-        return []
-
-    # Build runs: groups of consecutive notes within the gap threshold
     runs: list[list[int]] = []
     current: list[int] = [0]
-    for i in range(1, len(note_times_ms)):
-        gap = note_times_ms[i] - note_times_ms[i - 1]
-        threshold = _stream_gap_threshold(note_times_ms[i - 1], beatmap)
-        if gap <= threshold:
-            current.append(i)
+    for i, linked in enumerate(links):
+        if linked:
+            current.append(i + 1)
         else:
             runs.append(current)
-            current = [i]
+            current = [i + 1]
     runs.append(current)
 
     return [r for r in runs if len(r) >= 3]
@@ -284,14 +317,21 @@ def read_patterns(
     Steps:
       1. Match hit events to notes via the existing (correct) matcher in analyzer.
       2. For each note: compute snapping, density bucket, finger/hand, stream membership.
+         Density and streams come from stream links (real gap, snap in the
+         transition zone); snapping uses chart time.
       3. Return the record list in note order (same order as beatmap hit objects).
     """
     events  = _filter_gameplay_hits(replay.hit_events)
     results = _match_hits_to_notes(events, beatmap, replay.mods)
 
-    # --- Stream segmentation ---
+    # --- Stream links (§3.2) and segmentation (§3.3) ---
     note_times = [r.note.time for r in results]
-    raw_streams = segment_streams(note_times, beatmap)
+    chart_gaps = [b - a for a, b in zip(note_times, note_times[1:])]
+    links = [
+        is_stream_link(gap / replay.mod_rate, gap, _beat_grid_at(t, beatmap)[1])
+        for t, gap in zip(note_times, chart_gaps)
+    ]
+    raw_streams = segment_streams(links)
 
     # Build index: note_index → (stream_id, position_within_stream)
     stream_map: dict[int, tuple[int, int]] = {}
@@ -306,12 +346,20 @@ def read_patterns(
         key_mask = nr.key_used   # 0 for miss
 
         # Snapping — use note chart time (not hit time) per §3.2.
-        # Pass gap to adjacent notes so downbeat notes in streams are not
-        # mis-labelled as 1/1 slow when their neighbour gap implies 1/4 main.
+        # Pass gap to adjacent notes so downbeat notes in streams are tagged
+        # 1/4 rather than 1/1 when their neighbour gap implies the finer snap.
         prev_gap = note_times[idx] - note_times[idx - 1] if idx > 0 else None
         next_gap = note_times[idx + 1] - note_times[idx] if idx < len(note_times) - 1 else None
         snap   = _snapping_for_note(note.time, beatmap, prev_gap, next_gap)
-        bucket = density_bucket(snap)
+
+        # Density — real gap to the closest linked neighbour per §3.2
+        linked_gaps = [
+            gap / replay.mod_rate
+            for gap, linked in ((prev_gap, idx > 0 and links[idx - 1]),
+                                (next_gap, idx < len(links) and links[idx]))
+            if linked
+        ]
+        bucket = density_bucket(min(linked_gaps) if linked_gaps else None)
 
         # Finger / hand / double
         fps    = resolve_fingers(key_mask)

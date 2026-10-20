@@ -8,3 +8,5 @@ dev = ["pytest>=8.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["corpus: classifier validation against the local replay corpus (needs Songs folder)"]
+addopts = "-m 'not corpus'"

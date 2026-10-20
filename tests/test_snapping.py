@@ -1,7 +1,10 @@
 """Tests for snapping detection and density bucketing — §3.2."""
 import pytest
 from unittest.mock import MagicMock
-from pattern_reader import DensityBucket, density_bucket, snap_label, _beat_snap, _snapping_for_note
+from pattern_reader import (
+    DensityBucket, density_bucket, snap_label, _beat_snap, _snapping_for_note,
+    FAST_GAP_MS,
+)
 
 
 def _mock_beatmap(bpm: float, tp_time: float = 0.0):
@@ -20,18 +23,16 @@ def _mock_beatmap(bpm: float, tp_time: float = 0.0):
 # density_bucket
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("divisor,expected", [
-    (1, DensityBucket.SLOW),
-    (2, DensityBucket.SLOW),
-    (3, DensityBucket.MAIN),
-    (4, DensityBucket.MAIN),
-    (6, DensityBucket.FAST),
-    (8, DensityBucket.FAST),
-    (12, DensityBucket.FAST),
-    (16, DensityBucket.FAST),
+@pytest.mark.parametrize("gap,expected", [
+    (None,                DensityBucket.SLOW),   # not linked to either neighbour
+    (105.0,               DensityBucket.MAIN),   # linked in the transition zone
+    (75.0,                DensityBucket.MAIN),
+    (FAST_GAP_MS,         DensityBucket.MAIN),   # boundary is exclusive for fast
+    (FAST_GAP_MS - 0.1,   DensityBucket.FAST),
+    (30.0,                DensityBucket.FAST),
 ])
-def test_density_bucket(divisor, expected):
-    assert density_bucket(divisor) == expected
+def test_density_bucket(gap, expected):
+    assert density_bucket(gap) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -109,11 +110,11 @@ def test_beat_snap_fixture(fixture_beatmap):
 # Gap cross-check — §3.2 perceptual model
 # ---------------------------------------------------------------------------
 
-def test_downbeat_note_in_quarter_stream_tagged_main():
+def test_downbeat_note_in_quarter_stream_snaps_quarter():
     """
-    A 3-note 1/4 stream whose last note lands on the downbeat must be tagged main
-    for all three notes, not slow for the ones that happen to fall on coarser grid
-    positions (§3.2: snapping = subdivision the player perceives, not beat-phase alone).
+    A 3-note 1/4 stream whose last note lands on the downbeat must snap 1/4 for
+    all three notes, not 1/2 or 1/1 for the ones that happen to fall on coarser
+    grid positions (§3.2: snapping = subdivision the player perceives).
     """
     bpm = 171.0  # same BPM as the fixture map
     bm  = _mock_beatmap(bpm, tp_time=0.0)
@@ -121,8 +122,8 @@ def test_downbeat_note_in_quarter_stream_tagged_main():
     gap = beat_len / 4         # ≈ 87.7ms (1/4 note)
 
     # Three notes on the 1/4 grid, last one on the downbeat of the next beat.
-    # Beat-phase alone gives: 1/2 (slow), 1/4 (main), 1/1 (slow).
-    # With gap cross-check all three should resolve to 1/4 (main).
+    # Beat-phase alone gives: 1/2, 1/4, 1/1.
+    # With gap cross-check all three should resolve to 1/4.
     t0 = beat_len / 2   # half-beat  → phase snap = 2 (slow)
     t1 = t0 + gap       # 3/4-beat   → phase snap = 4 (main)
     t2 = t1 + gap       # downbeat   → phase snap = 1 (slow)
@@ -131,14 +132,12 @@ def test_downbeat_note_in_quarter_stream_tagged_main():
     snap1 = _snapping_for_note(t1, bm, prev_gap_ms=gap,   next_gap_ms=gap)
     snap2 = _snapping_for_note(t2, bm, prev_gap_ms=gap,   next_gap_ms=None)
 
-    assert density_bucket(snap0) == DensityBucket.MAIN, f"note 0: snap={snap0}"
-    assert density_bucket(snap1) == DensityBucket.MAIN, f"note 1: snap={snap1}"
-    assert density_bucket(snap2) == DensityBucket.MAIN, f"note 2: snap={snap2}"
+    assert (snap0, snap1, snap2) == (4, 4, 4)
 
 
-def test_truly_isolated_downbeat_stays_slow():
+def test_truly_isolated_downbeat_stays_whole():
     """
-    An isolated note on the downbeat with no close neighbours stays 1/1 slow.
+    An isolated note on the downbeat with no close neighbours stays 1/1.
     The gap cross-check should not promote it when neighbours are far away.
     """
     bpm = 171.0
@@ -152,4 +151,4 @@ def test_truly_isolated_downbeat_stays_slow():
         prev_gap_ms=beat_len * 2,
         next_gap_ms=beat_len * 2,
     )
-    assert density_bucket(snap) == DensityBucket.SLOW
+    assert snap == 1

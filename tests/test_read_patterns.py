@@ -1,6 +1,8 @@
-"""End-to-end tests for read_patterns() and infer_layout() — §3."""
+"""End-to-end tests for read_patterns() — §3."""
+import dataclasses
 import math
 import pytest
+from osr_parser import MOD_DOUBLETIME
 from osu_parser import NOTE_DON, NOTE_KAT
 from pattern_reader import (
     read_patterns,
@@ -99,11 +101,45 @@ def test_all_snappings_are_positive(fixture_replay, fixture_beatmap):
     assert all(r.snapping > 0 for r in records)
 
 
-def test_density_bucket_consistent_with_snapping(fixture_replay, fixture_beatmap):
-    from pattern_reader import density_bucket
-    records = read_patterns(fixture_replay, fixture_beatmap)
-    for r in records:
-        assert r.density_bucket == density_bucket(r.snapping)
+def _neighbour_real_gaps(records, rate):
+    times = [r.time_ms / rate for r in records]
+    for i in range(len(times)):
+        gaps = []
+        if i > 0:
+            gaps.append(times[i] - times[i - 1])
+        if i + 1 < len(times):
+            gaps.append(times[i + 1] - times[i])
+        yield gaps
+
+
+def _check_density_invariants(records, rate):
+    from pattern_reader import ALWAYS_STREAM_GAP_MS, NEVER_STREAM_GAP_MS, FAST_GAP_MS
+    for r, gaps in zip(records, _neighbour_real_gaps(records, rate)):
+        if r.in_stream:
+            assert r.density_bucket != DensityBucket.SLOW
+        if r.density_bucket == DensityBucket.SLOW:
+            # Gaps this short always link, so a slow note can't have one
+            assert all(g > ALWAYS_STREAM_GAP_MS for g in gaps)
+        else:
+            # Linked notes need a neighbour within the outer bound
+            assert any(g <= NEVER_STREAM_GAP_MS for g in gaps)
+        if r.density_bucket == DensityBucket.FAST:
+            assert any(g < FAST_GAP_MS for g in gaps)
+
+
+def test_density_bucket_follows_stream_links(fixture_replay, fixture_beatmap):
+    _check_density_invariants(read_patterns(fixture_replay, fixture_beatmap), 1.0)
+
+
+def test_double_time_uses_real_gaps(fixture_replay, fixture_beatmap):
+    dt_replay = dataclasses.replace(fixture_replay, mods=fixture_replay.mods | MOD_DOUBLETIME)
+    nm = read_patterns(fixture_replay, fixture_beatmap)
+    dt = read_patterns(dt_replay, fixture_beatmap)
+    _check_density_invariants(dt, 1.5)
+    # Faster play → gaps shrink → strictly more notes join streams on this map
+    assert sum(r.in_stream for r in dt) > sum(r.in_stream for r in nm)
+    # Snapping is chart-space and must not change with rate
+    assert [r.snapping for r in dt] == [r.snapping for r in nm]
 
 
 def test_fixture_has_main_density_notes(fixture_replay, fixture_beatmap):
@@ -162,5 +198,3 @@ def test_non_stream_notes_have_null_stream_id(fixture_replay, fixture_beatmap):
             assert not r.is_first_in_stream
             assert not r.is_last_in_stream
 
-
-# infer_layout() removed from public API — see §3.5 and Phase 2.
