@@ -6,6 +6,7 @@ Usage:
     python main.py <replay.osr>    (opens the app with this replay)
     python main.py --help          (the command-line tools)
 """
+import os
 import sys
 import math
 import argparse
@@ -24,6 +25,8 @@ from mass_add import is_lazer_folder, load_records, md5_index, osr_paths, player
 from problems import find_replay_problems, find_weak_zones, compare_to_peers
 from profile import playstyle_for, save_playstyle
 import config as cfg
+
+WINDOW_CLASS = "taiko-replay-analyzer"
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +345,8 @@ def main():
     parser = argparse.ArgumentParser(description="osu!Taiko Replay Analyzer")
     parser.add_argument("replay",      nargs="?", help="Path to .osr replay file")
     parser.add_argument("--songs",     help="Path to osu! Songs folder")
+    parser.add_argument("--at", type=float, metavar="MS",
+                        help="With a replay: open it at the issue starting at this map time (ms)")
     parser.add_argument("--mass-add",  action="store_true",
                         help="Open the app at 'Add a folder of replays'")
     parser.add_argument("--profile",   nargs="?", const="",
@@ -405,6 +410,10 @@ def main():
     cfg.refresh()
 
     # --- The app: replays, profiles and tools in one window ---
+    # The window's class (Wayland app_id / X11 WM_CLASS), so a window manager rule
+    # can place it (the author's Hyprland puts it on workspace 15)
+    for var in ("SDL_VIDEO_WAYLAND_WMCLASS", "SDL_VIDEO_X11_WMCLASS", "SDL_APP_ID"):
+        os.environ.setdefault(var, WINDOW_CLASS)
     pygame.init()
     pygame.mixer.pre_init(44100, -16, 2, 512)
     pygame.mixer.init()
@@ -422,7 +431,7 @@ def main():
         lazer_folder = lazer_folder or cfg.get_lazer_folder() or detect_lazer_folder()
     try:
         App(screen, songs_folder, lazer_folder).run(replay=args.replay, profile_name=args.profile or None,
-                                                    mass_add=args.mass_add)
+                                                    mass_add=args.mass_add, at_ms=args.at)
     except Exception:
         _write_crash_log()
         raise

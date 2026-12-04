@@ -290,6 +290,27 @@ def merge_clusters(problems, note_results) -> list:
     return out
 
 
+WHOLE_REPLAY_KINDS = ("off_style", "timing_drift")   # issues about the whole replay, not a part
+
+
+def replay_issues(analysis, playstyle) -> tuple[list, list]:
+    """
+    Issues list: accuracy problems from the analyzer (spec §5.3) plus the
+    playstyle problems (§5.4/§5.5). Alternation breaks without an accuracy
+    cost are kept apart so they don't flood the list — they stay on the timeline.
+    Returns (issues, minor breaks), each sorted by time.
+    """
+    issues = merge_clusters(list(analysis.problems), analysis.note_results)
+    minor = []
+    if playstyle:
+        for p in playstyle.problems:
+            if p.kind == "alt_break" and p.severity < BREAK_SEVERITY_COSTLY:
+                minor.append(p)
+            else:
+                issues.append(p)
+    return sorted(issues, key=lambda p: p.start_ms), minor
+
+
 def span_stats(results, rate: float) -> dict | None:
     """Judgement counts, accuracy, and timing in real ms (mean and UR of the 300s, early/late of every hit)."""
     if not results:
@@ -514,20 +535,7 @@ class Viewer:
         return max(0.0, min(self.song_end_ms, frac * self.song_end_ms))
 
     def _build_issues(self) -> tuple[list, list]:
-        """
-        Issues list: accuracy problems from the analyzer (spec §5.3) plus the
-        playstyle problems (§5.4/§5.5). Alternation breaks without an accuracy
-        cost are kept apart so they don't flood the list — they stay on the timeline.
-        """
-        issues = merge_clusters(list(self.analysis.problems), self.analysis.note_results)
-        minor = []
-        if self.playstyle:
-            for p in self.playstyle.problems:
-                if p.kind == "alt_break" and p.severity < BREAK_SEVERITY_COSTLY:
-                    minor.append(p)
-                else:
-                    issues.append(p)
-        return sorted(issues, key=lambda p: p.start_ms), minor
+        return replay_issues(self.analysis, self.playstyle)
 
     # ------------------------------------------------------------------
     # Fonts
@@ -2400,7 +2408,7 @@ class Viewer:
         "off_style":       ("Off-style",    "≠", GOLD),
         "timing_drift":    ("Timing",       "→", (180, 160, 255)),
     }
-    _WHOLE_REPLAY = ("off_style", "timing_drift")
+    _WHOLE_REPLAY = WHOLE_REPLAY_KINDS
 
     def _issue_list(self) -> list:
         """The Issues tab's list under the current filter. Minor alternation breaks only under Alt breaks."""
@@ -2416,6 +2424,15 @@ class Viewer:
         self._issue_filter = kind
         self._issue_sel = index
         self.problem_scroll = 0
+
+    def open_issue_at(self, start_ms: float):
+        """The Issues tab at the issue starting at start_ms (as the desk lists it), else just seek there."""
+        i = next((i for i, p in enumerate(self._issues) if p.start_ms == start_ms), None)
+        if i is None:
+            self._seek(max(0.0, start_ms - 1500.0))
+            return
+        self._open_issues(None, i)
+        self._select_issue(i)
 
     def _select_issue(self, index: int, seek: bool = True):
         issues = self._issue_list()

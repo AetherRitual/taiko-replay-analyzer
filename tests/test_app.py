@@ -120,6 +120,17 @@ def test_an_issue_becomes_a_practice_diff_next_to_the_map(app):
     assert app.dialogs[-1].title == "Practice diff ready"
 
 
+def test_a_replay_opened_at_an_issue_shows_that_issue(app, monkeypatch):
+    issues = [ProblemSection(30000, 31000, "miss_cluster", "2 misses in 1.0s", 0.4),
+              ProblemSection(60000, 65000, "hundred_cluster", "5 100s in 5.0s", 0.5)]
+    monkeypatch.setattr(Viewer, "_build_issues", lambda self: (issues, []))
+    app.pm.create_profile("vodnanen")
+    app.open_path(str(FIXTURES / "replay.osr"), at_ms=60000)
+    _settle(app)
+    v = app.screen
+    assert isinstance(v, Viewer) and v._issue_sel == 1 and v.game_time == 58500
+
+
 def test_maps_outside_a_songs_folder_get_no_practice_button(app):
     app.open_path(str(FIXTURES / "replay.osr"))
     _settle(app)

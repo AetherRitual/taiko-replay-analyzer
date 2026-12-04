@@ -150,6 +150,17 @@ def portable(loaded: LoadedReplay) -> LoadedReplay:
     return LoadedReplay(loaded.path, loaded.replay, NullBeatmap(), analyze_portable(loaded.replay))
 
 
+def watch_folders(songs_folder: Path | None, lazer_folder: Path | None) -> list[Path]:
+    """osu! stable's Replays folder (next to Songs) and lazer's exports folder."""
+    folders = []
+    if songs_folder is not None:
+        folders.append(songs_folder.parent / "Replays")
+    lazer = lazer_folder or detect_lazer_folder()
+    if lazer is not None:
+        folders.append(lazer.parent / "exports")
+    return [f for f in folders if f.is_dir()]
+
+
 def new_replays(folders: list[Path], since: float, known: set[str]) -> tuple[list[tuple[Path, object]], float]:
     """
     osu!taiko replays in the folders written after `since` (a file time) that no
@@ -628,6 +639,7 @@ class App:
         self.inbox_rect = None
         self._inbox_newest = 0.0                     # file time of the newest replay looked at
         self._watching = None                        # the folder check running, if any
+        self._open_at: float | None = None           # open the next replay at this issue / time
         self._last_watch = -WATCH_EVERY_MS
         self.mouse = (0, 0)
         self.running = True
@@ -756,6 +768,9 @@ class App:
                    profile=self.profile, playstyle=loaded.playstyle, patterns=loaded.patterns,
                    esc_to_profile=from_profile and self.profile is not None, embedded=True)
         v.origin = (0, self.bar_h)
+        if self._open_at is not None:
+            v.open_issue_at(self._open_at)
+            self._open_at = None
         if loaded.osu_path is not None and can_practice(loaded.osu_path):
             v.on_practice_diff = lambda problem: self.make_practice_diff(loaded, problem)
         self.screen = v
@@ -792,7 +807,10 @@ class App:
         osu = rec.get("osu_path")
         self.open_path(rec["osr_path"], Path(osu) if osu else None, from_profile=True)
 
-    def open_path(self, path: str, osu_path: Path | None = None, from_profile: bool = False):
+    def open_path(self, path: str, osu_path: Path | None = None, from_profile: bool = False,
+                  at_ms: float | None = None):
+        """Open a replay; at_ms: at the issue starting there (from the desk), else at that time."""
+        self._open_at = at_ms
         p = Path(path).expanduser()
         if p.is_dir():
             self.mass_add_dialog(str(p))
@@ -1256,14 +1274,7 @@ class App:
     # ── new replays in the osu! folders ────────────────────────────────
 
     def watch_folders(self) -> list[Path]:
-        """osu! stable's Replays folder (next to Songs) and lazer's exports folder."""
-        folders = []
-        if self.songs_folder is not None:
-            folders.append(self.songs_folder.parent / "Replays")
-        lazer = self.lazer_folder or detect_lazer_folder()
-        if lazer is not None:
-            folders.append(lazer.parent / "exports")
-        return [f for f in folders if f.is_dir()]
+        return watch_folders(self.songs_folder, self.lazer_folder)
 
     def check_new_replays(self, wait: bool = False, manual: bool = False):
         """
@@ -1588,7 +1599,8 @@ class App:
         self._draw_menu(self.display)
         self._draw_toasts(self.display)
 
-    def run(self, replay: str | None = None, profile_name: str | None = None, mass_add: bool = False):
+    def run(self, replay: str | None = None, profile_name: str | None = None, mass_add: bool = False,
+            at_ms: float | None = None):
         """Open the starting screen, then run until quit."""
         start = (self.pm.find_profile(profile_name) if profile_name
                  else self.pm.find_profile(cfg.get("last_profile")) if cfg.get("last_profile") else None)
@@ -1597,7 +1609,7 @@ class App:
         else:
             self.show_home()
         if replay:
-            self.open_path(replay)
+            self.open_path(replay, at_ms=at_ms)
         if mass_add:
             self.mass_add_dialog()
         self._first_launch_examples()
