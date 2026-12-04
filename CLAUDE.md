@@ -19,7 +19,7 @@ A formal spec for the rewrite exists at `docs/playstyle-detection.md`. **Read it
 The fundamentals are done; the tool is now tailored to the author's own practice. Commit 132c584 is the last general-purpose ("plug and play") version. The goals, roughly in order:
 
 1. **Practice diffs** (`docs/practice-diffs.md`): one button turns a problem part (±15 s of context) into a new difficulty in the map's folder. Done in v1.
-2. **Workspace 15 desk:** the app lives on Hyprland workspace 15 (Super+AltGr+5), like the author's Quickshell desks on 9 and 11–14 (`~/.config/quickshell/dashboard`, `widgets/Desk.qml`). A desk shows the analysis from a JSON CLI in this repo, and the pygame viewer opens on workspace 15 over it to watch replays.
+2. **Workspace 15 desk** (v1 done 2026-12-04): the app lives on Hyprland workspace 15 (Super+AltGr+5), like the author's Quickshell desks on 9 and 11–14 (`~/.config/quickshell/dashboard`, `widgets/Desk.qml`). A desk shows the analysis from a JSON CLI in this repo, and the pygame viewer opens on workspace 15 over it to watch replays.
 3. **Why it went wrong:** classify problem parts by likely cause (misread, stamina, physical/speed). Needs a spec section first, written with the author.
 4. **Problem/pattern profile → map scan:** find a player's likely problem parts in a map they haven't played, and make practice diffs from them.
 
@@ -42,6 +42,7 @@ classifier.py        # classification layer — spec §4 (new)
 problems.py          # problem detection — spec §5 (new)
 pattern_stats.py     # pattern weakness — spec §8.1 (new)
 practice.py          # practice diffs — docs/practice-diffs.md
+desk.py              # JSON for the workspace-15 Quickshell desk (~/.config/quickshell/dashboard/replay/)
 profile.py           # profiles (SQLite), stored playstyle data, per-replay summary cache
                      #   (note: shadows stdlib `profile`)
 profile_viewer.py    # profile UI
