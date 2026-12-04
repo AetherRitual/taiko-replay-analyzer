@@ -11,6 +11,7 @@ import pygame
 import pytest
 
 import app as app_shell
+from analyzer import ProblemSection
 import config as cfg
 import main
 import osu_parser
@@ -101,6 +102,33 @@ def test_viewer_p_goes_to_the_profile_and_back(app):
     assert isinstance(app.screen, ProfileViewer)
     app.back_to_replay()
     assert isinstance(app.screen, Viewer)
+
+
+def test_an_issue_becomes_a_practice_diff_next_to_the_map(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    v = app.screen
+    v._issues = [ProblemSection(60000, 65000, "miss_cluster", "2 misses in 5.0s", 0.4)]
+    v._open_issues(None)
+    app.frame(0.01)
+    _click(app, v._issue_btns["practice"].move(*v.origin))
+    made = [p for p in app.songs_folder.glob("*.osu") if p.name != "map.osu"]
+    assert len(made) == 1 and "practice 1:00-1:05" in made[0].read_text(encoding="utf-8")
+    assert app.dialogs[-1].title == "Practice diff ready"
+
+
+def test_maps_outside_a_songs_folder_get_no_practice_button(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    app.loaded.osu_path = Path("/lazer/files/3/3f/3f" + "0" * 62)
+    app.show_replay(app.loaded, from_profile=False)
+    assert app.screen.on_practice_diff is None
 
 
 def test_missing_beatmap_offers_the_replay_without_it(app):

@@ -1,0 +1,47 @@
+# Practice Difficulties — Specification
+
+> **Status:** v1 (2026-12-04). One button turns a problem part of a replay into a new
+> difficulty of the same map, ready to play in osu!stable.
+
+## §1 Purpose
+
+A problem found in a replay (an issue in the viewer's Issues tab) is a part of a map worth practising. A **practice diff** is a copy of that map's difficulty that keeps only that part, with context around it, saved next to the original so osu! lists it in the same beatmap set.
+
+## §2 The part
+
+- **Problem part:** the issue's `start_ms`–`end_ms`, in map time.
+- **Context:** `CONTEXT_S` seconds before and after it, in real time (what the player experiences). In map time that is `CONTEXT_S × 1000 × mod rate` ms (DT/NC 1.5, HT 0.75).
+- **Window:** problem part + context on each side, clamped to the map.
+- Issues spanning the whole replay (`off_style`) have no part and get no practice diff.
+
+## §3 The difficulty
+
+A practice diff is the original `.osu` file with only these changes:
+
+1. **Hit objects:** only those whose start time is inside the window. A drumroll or denden that starts before the window is dropped, even if it reaches into it.
+2. **Break periods** (`[Events]`): only those fully inside the window.
+3. **`Version`:** the original's, plus ` (practice m:ss-m:ss)` with the problem part's start and end (` (practice m:ss)` when both fall in the same second).
+4. **`BeatmapID`:** 0, so osu! treats it as a local, unsubmitted difficulty.
+5. **`Tags`:** `practice` is added, so all practice diffs can be found by searching "practice" in song select.
+
+Everything else stays byte for byte: audio file, timing points (all of them, including those before the window), SV, kiai, colours, storyboard. The song plays from its start; osu! offers Skip up to shortly before the first note.
+
+**Mods** are not baked in. A part from a DT replay is played with DT, and the confirmation says so.
+
+## §4 The file
+
+- Saved in the original's folder as `Artist - Title (Creator) [Version].osu`, the name osu! itself uses, with the characters Windows doesn't allow in file names removed.
+- The same part made twice gives the same name, and the file is overwritten.
+- Only maps in an osu!stable `Songs` folder can get practice diffs. Lazer's `files` folder is a hash store lazer manages itself, and files added to it aren't seen.
+- osu!stable picks up new difficulties when the song select is refreshed (F5).
+
+## §5 Thresholds
+
+| Threshold | Value | Notes |
+|---|---|---|
+| `CONTEXT_S` | 15 | seconds of context each side, real time (author's choice) |
+
+## §6 What it doesn't do
+
+- No rate changes, audio edits or looping (the original song is used).
+- No practice diffs for parts that weren't found as issues in a replay. Parts found in a map the player hasn't played, from their problem profile, are a later step.

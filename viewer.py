@@ -436,6 +436,7 @@ class Viewer:
         self._issue_chip_rects: list = []
         self._issue_list_rects: list = []
         self._issue_btns: dict = {}
+        self.on_practice_diff = None    # set by the app: (ProblemSection) → makes a practice diff
         self._rec_by_time = {r.time_ms: r for r in playstyle.records} if playstyle is not None else {}
         self._section_rects: list = []  # (rect, section start ms), rebuilt each draw
         urs = [u for r in (profile or {}).get("replays", [])
@@ -2569,9 +2570,11 @@ class Viewer:
         # Buttons
         bx = x0
         for key, label in (("jump", "Jump there  [Enter]"), ("play", "► Play from there"),
-                           ("loop", "↔ Loop this part")):
+                           ("loop", "↔ Loop this part"), ("practice", "+ Practice diff")):
             if whole:
                 break
+            if key == "practice" and self.on_practice_diff is None:
+                continue
             img = self.f_sm.render(label, True, TEXT_COL)
             b = pygame.Rect(bx, y, img.get_width() + self.vs(20), img.get_height() + self.vs(10))
             pygame.draw.rect(surf, (36, 42, 66), b, border_radius=self.vs(5))
@@ -2834,6 +2837,9 @@ class Viewer:
             for key, rect in self._issue_btns.items():
                 if rect.collidepoint(mx, my):
                     self._select_issue(self._issue_sel)
+                    if key == "practice":
+                        self.on_practice_diff(self._issue_list()[self._issue_sel])
+                        return True
                     if key == "loop":
                         p = self._issue_list()[self._issue_sel]
                         self._loop, self._loop_mark = (max(0.0, p.start_ms - 1500.0), p.end_ms + 1000.0), None

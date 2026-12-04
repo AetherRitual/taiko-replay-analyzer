@@ -30,6 +30,7 @@ from osr_parser import parse_osr
 from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
 from pattern_reader import read_patterns
 from pattern_stats import replay_patterns
+from practice import CONTEXT_S, can_practice, write_practice_diff
 from problems import replay_playstyle
 from profile import (PROFILE_DIR, ProfileManager, ReplaySummary, SummaryCache, buildable_md5s, load_playstyles,
                      playstyle_for, playstyle_items, save_playstyle_from)
@@ -755,6 +756,8 @@ class App:
                    profile=self.profile, playstyle=loaded.playstyle, patterns=loaded.patterns,
                    esc_to_profile=from_profile and self.profile is not None, embedded=True)
         v.origin = (0, self.bar_h)
+        if loaded.osu_path is not None and can_practice(loaded.osu_path):
+            v.on_practice_diff = lambda problem: self.make_practice_diff(loaded, problem)
         self.screen = v
 
     def back_to_replay(self):
@@ -944,6 +947,22 @@ class App:
             return None
         md5 = self.loaded.replay.replay_md5
         return next((r for r in self.profile.get("replays", []) if r.get("replay_md5") == md5), None)
+
+    def make_practice_diff(self, loaded: LoadedReplay, problem):
+        """A new difficulty of the map with just this part and its context (docs/practice-diffs.md)."""
+        try:
+            diff = write_practice_diff(loaded.osu_path, problem.start_ms, problem.end_ms,
+                                       loaded.replay.mod_rate)
+        except OSError as e:
+            self.dialogs.append(MessageDialog("Couldn't save the practice diff", [str(e)]))
+            return
+        lines = [f"[{diff.version}]  ·  {diff.notes} notes",
+                 (str(diff.path.parent), DIM_TEXT),
+                 "In osu!, press F5 in song select if it doesn't show yet. Search \"practice\" to list them all."]
+        if loaded.replay.mod_rate != 1.0:
+            speed = "DT" if loaded.replay.mod_rate > 1 else "HT"
+            lines.append((f"Play it with {speed}: the part and its {CONTEXT_S:g} s of context are timed for that speed.", GOLD))
+        self.dialogs.append(MessageDialog("Practice diff ready", lines))
 
     def remove_current_replay(self):
         rec = self._current_record()
