@@ -5,6 +5,7 @@ _CONFIG_PATH = Path(__file__).parent / "config.txt"
 
 _DEFAULTS = {
     "songs_folder": "",
+    "lazer_folder": "",
     "last_profile": "",
     "replays_checked": "",
     "examples_built": "",
@@ -14,7 +15,8 @@ _DEFAULTS = {
 }
 
 _COMMENTS = {
-    "songs_folder": "Path to your osu! Songs folder",
+    "songs_folder": "Path to your osu!stable Songs folder (empty: found automatically)",
+    "lazer_folder": "Path to osu!lazer's files folder (empty: found automatically)",
     "last_profile": "Profile the app opens with",
     "replays_checked": "New replays in the osu! folders are looked for after this time (seconds since 1970)",
     "examples_built": "1 once the example players (player profile replays/) have been set up",
@@ -83,6 +85,12 @@ def set(key: str, value: str) -> None:
     data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
     data[key] = value
     _write(data)
+
+
+def get_lazer_folder() -> Path | None:
+    """The configured lazer files folder, or None if not set / doesn't exist."""
+    val = get("lazer_folder")
+    return Path(val) if val and Path(val).is_dir() else None
 
 
 def get_float(key: str) -> float:

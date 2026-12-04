@@ -25,9 +25,9 @@ import config as cfg
 from analyzer import analyze, analyze_portable
 from classifier import label as playstyle_label
 from compare_view import CompareScreen
-from mass_add import md5_index
+from mass_add import BeatmapIndex, is_lazer_folder
 from osr_parser import parse_osr
-from osu_parser import NullBeatmap, detect_lazer_folder, find_beatmap_by_md5, parse_osu
+from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
 from pattern_reader import read_patterns
 from pattern_stats import replay_patterns
 from problems import replay_playstyle
@@ -83,24 +83,19 @@ class LoadedReplay:
     date: str = ""                # as stored in the profile, when opened from one
 
 
-def load_replay(path: Path, songs_folder: Path | None, osu_path: Path | None = None,
+def load_replay(path: Path, folders: list[Path], osu_path: Path | None = None,
                 progress: Callable[[int, int, str], None] = lambda d, t, s: None,
                 index: dict[str, Path] | None = None) -> LoadedReplay:
     """
     Parse a replay, find its beatmap and analyze it. The beatmap is osu_path if
-    known, else looked up in index (beatmap MD5 → path; batches hash the Songs
-    folder once), else searched for in the Songs folder.
+    known, else looked up in index (beatmap MD5 → path, for batches), else in
+    the beatmap folders' index (BeatmapIndex).
     """
     progress(0, 0, "Reading the replay…")
     replay = parse_osr(str(path))
-    if index is not None and (osu_path is None or not osu_path.exists()):
-        osu_path = index.get(replay.beatmap_md5)
-    elif osu_path is None or not osu_path.exists():
-        osu_path = None
-        if songs_folder is not None and songs_folder.exists():
-            progress(0, 0, "Looking for the beatmap…")
-            osu_path = find_beatmap_by_md5(songs_folder, replay.beatmap_md5,
-                                           lambda d, t: progress(d, t, "Looking for the beatmap…"))
+    if osu_path is None or not osu_path.exists():
+        osu_path = find_map(replay.beatmap_md5, folders, index,
+                            lambda d, t: progress(d, t, "Indexing your beatmaps (once)…"))
     if osu_path is None:
         return LoadedReplay(path, replay)
     progress(0, 0, "Analyzing…")
@@ -110,14 +105,15 @@ def load_replay(path: Path, songs_folder: Path | None, osu_path: Path | None = N
     return LoadedReplay(path, replay, beatmap, analysis, osu_path, playstyle, patterns)
 
 
-def songs_index(songs_folder: Path) -> dict[str, Path] | None:
-    """Beatmap MD5 → .osu path for a stable Songs folder; None for lazer's files/ (searched per replay)."""
-    if next(songs_folder.rglob("*.osu"), None) is None:
-        return None
-    return md5_index(songs_folder)
+def find_map(md5: str, folders: list[Path], index: dict[str, Path] | None = None,
+             progress: Callable[[int, int], None] | None = None) -> Path | None:
+    """A beatmap by MD5: from a batch's index, else the beatmap folders' index (walking them if needed)."""
+    if index is not None:
+        return index.get(md5)
+    return BeatmapIndex().find(folders, md5, progress) if folders else None
 
 
-def import_replay(path: Path, songs_folder: Path, index: dict[str, Path] | None, pm: ProfileManager,
+def import_replay(path: Path, folders: list[Path], index: dict[str, Path] | None, pm: ProfileManager,
                   cache: SummaryCache) -> tuple[str, str]:
     """
     Save one replay to its player's profile (made if needed) and summarise it for
@@ -130,7 +126,7 @@ def import_replay(path: Path, songs_folder: Path, index: dict[str, Path] | None,
         return "?", "errors"
     if replay.mode != 1:
         return replay.player_name, "errors"
-    osu = index.get(replay.beatmap_md5) if index is not None else find_beatmap_by_md5(songs_folder, replay.beatmap_md5)
+    osu = find_map(replay.beatmap_md5, folders, index)
     if osu is None:
         return replay.player_name, "errors"
     beatmap = parse_osu(osu)
@@ -611,10 +607,11 @@ def app_icon() -> pygame.Surface:
 
 
 class App:
-    def __init__(self, screen: pygame.Surface, songs_folder: Path | None):
+    def __init__(self, screen: pygame.Surface, songs_folder: Path | None, lazer_folder: Path | None = None):
         self.display = screen
         pygame.display.set_icon(app_icon())
-        self.songs_folder = songs_folder
+        self.songs_folder = songs_folder     # osu!stable's Songs folder
+        self.lazer_folder = lazer_folder     # osu!lazer's files folder
         self.pm = ProfileManager()
         self.profile: dict | None = None        # the profile being looked at
         self.loaded: LoadedReplay | None = None  # the replay open in the viewer, if any
@@ -640,6 +637,7 @@ class App:
                 MenuItem("Open replay…", self.open_replay_dialog, "Ctrl+O"),
                 MenuItem("Find a replay of this profile…", self.recent_replays_dialog, "Ctrl+F",
                          lambda: self.profile is not None),
+                MenuItem("Check for new replays", lambda: self.check_new_replays(manual=True), "Ctrl+N"),
                 SEPARATOR,
                 MenuItem("Back to the replay", self.back_to_replay, "",
                          lambda: self.loaded is not None and not isinstance(self.screen, Viewer)),
@@ -668,13 +666,18 @@ class App:
                 MenuItem("Set up the example players again", self.build_peers, "",
                          lambda: not self.busy("Setting up")),
                 SEPARATOR,
-                MenuItem("Songs folder…", self.songs_folder_dialog),
+                MenuItem("Beatmap folders (osu!stable / lazer)…", self.map_folders_dialog),
             ]),
             ("Help", [
                 MenuItem("Keyboard shortcuts", self.shortcuts_dialog, "F1"),
                 MenuItem("About", self.about_dialog),
             ]),
         ]
+
+    @property
+    def map_folders(self) -> list[Path]:
+        """Where beatmaps are looked for: the stable Songs folder and lazer's files folder, if set."""
+        return [f for f in (self.songs_folder, self.lazer_folder) if f is not None and f.is_dir()]
 
     # ── geometry and drawing helpers ────────────────────────────────────
 
@@ -768,7 +771,7 @@ class App:
     # ── opening replays ────────────────────────────────────────────────
 
     def open_replay_dialog(self):
-        start = str(self.songs_folder.parent / "Replays") if self.songs_folder else ""
+        start = str(self.watch_folders()[0]) if self.watch_folders() else ""
         self.dialogs.append(InputDialog(
             "Open a replay", "Path to an osu!taiko replay (.osr)", self.open_path, browse_kind="file",
             ok_label="Open", hint=start + ("/…" if start else "")))
@@ -798,7 +801,7 @@ class App:
             self.dialogs.append(MessageDialog("Not a replay", [f"{p.name} isn't an osu! replay (.osr)."]))
             return
         self.run_job(Job("Opening the replay",
-                         lambda job: load_replay(p, self.songs_folder, osu_path, job.progress),
+                         lambda job: load_replay(p, self.map_folders, osu_path, job.progress),
                          lambda loaded: self._replay_loaded(loaded, from_profile)))
 
     def _replay_loaded(self, loaded: LoadedReplay, from_profile: bool):
@@ -807,11 +810,11 @@ class App:
                 f"{loaded.path.name} is from another game mode; this app only reads taiko."]))
             return
         if loaded.beatmap is None:
-            where = str(self.songs_folder) if self.songs_folder else "no Songs folder is set"
+            where = " or ".join(str(f) for f in self.map_folders) or "no beatmap folder is set"
             self.dialogs.append(MessageDialog("Beatmap not found", [
-                f"The map of {loaded.path.name} isn't in your Songs folder ({where}).",
-                ("Without it only the playstyle from key presses can be shown.", DIM_TEXT)], [
-                Button("Set Songs folder…", self.songs_folder_dialog),
+                f"The map of {loaded.path.name} isn't in your beatmaps ({where}).",
+                ("Without it only the key presses can be shown.", DIM_TEXT)], [
+                Button("Beatmap folders…", self.map_folders_dialog),
                 Button("Cancel", lambda: None),
                 Button("Open without the map", lambda: self._show_portable(loaded), primary=True)]))
             return
@@ -917,7 +920,7 @@ class App:
             plays = []
             for rec in (a, b):
                 job.progress(len(plays), 2, f"Reading the play of {rec.get('date', '')}…")
-                loaded = load_replay(Path(rec["osr_path"]), self.songs_folder,
+                loaded = load_replay(Path(rec["osr_path"]), self.map_folders,
                                      Path(rec["osu_path"]) if rec.get("osu_path") else None)
                 loaded.date = rec.get("date", "")
                 plays.append(loaded)
@@ -1061,20 +1064,20 @@ class App:
 
     def add_replays(self, paths: list[Path], summary: bool = True, on_done: Callable[[], None] | None = None):
         """Save replays to their players' profiles in the background; then keep the current profile's data current."""
-        if self.songs_folder is None:
-            self.dialogs.append(MessageDialog("Songs folder needed", [
-                "Replays are saved with their beatmaps: set your osu! Songs folder first."], [
-                Button("Cancel", lambda: None), Button("Songs folder…", self.songs_folder_dialog, primary=True)]))
+        if not self.map_folders:
+            self.dialogs.append(MessageDialog("Beatmaps needed", [
+                "Replays are saved with their beatmaps: tell the app where your osu! beatmaps are first."], [
+                Button("Cancel", lambda: None), Button("Beatmap folders…", self.map_folders_dialog, primary=True)]))
             return
 
         def work(job):
             stats = {}
             pm, cache = ProfileManager(), SummaryCache()
-            job.progress(0, 0, "Indexing your Songs folder…")
-            index = songs_index(self.songs_folder)
+            index = BeatmapIndex().all(self.map_folders,
+                                       lambda d, t: job.progress(d, t, "Indexing your beatmaps…"))
             for i, p in enumerate(paths):
                 job.progress(i, len(paths), p.name)
-                player, outcome = import_replay(p, self.songs_folder, index, pm, cache)
+                player, outcome = import_replay(p, self.map_folders, index, pm, cache)
                 stats.setdefault(player, {"added": 0, "skipped": 0, "errors": 0})[outcome] += 1
             return stats
 
@@ -1116,20 +1119,20 @@ class App:
                 self.dialogs.append(MessageDialog("No example players", [
                     f"Put one folder of replays per player in {CORPUS}."]))
             return
-        if self.songs_folder is None:
+        if not self.map_folders:
             if not quiet:
-                self.songs_folder_dialog()
+                self.map_folders_dialog()
             return
 
         def work(job):
             pm, cache = ProfileManager(), SummaryCache()
-            job.progress(0, 0, "Indexing your Songs folder…")
-            index = songs_index(self.songs_folder)
+            index = BeatmapIndex().all(self.map_folders,
+                                       lambda d, t: job.progress(d, t, "Indexing your beatmaps…"))
             paths = [p for f in folders for p in sorted(f.glob("*.osr"))]
             players = set()
             for i, p in enumerate(paths):
                 job.progress(i, len(paths), f"Reading {p.parent.name}…")
-                player, outcome = import_replay(p, self.songs_folder, index, pm, cache)
+                player, outcome = import_replay(p, self.map_folders, index, pm, cache)
                 if outcome != "errors":
                     players.add(player)
             built = []
@@ -1159,28 +1162,62 @@ class App:
 
     def _first_launch_examples(self):
         """The first time a Songs folder is known, the example players are set up in the background."""
-        if not cfg.get("examples_built") and self.songs_folder is not None and example_folders() \
+        if not cfg.get("examples_built") and self.map_folders and example_folders() \
                 and not self.busy("Setting up"):
             self.build_peers(quiet=True)
 
-    def songs_folder_dialog(self):
+    def map_folders_dialog(self):
+        """Where the beatmaps are: osu!stable's Songs folder, lazer's files folder, or both."""
+        def row(name, folder, detected):
+            if folder is not None:
+                return f"{name}:  {folder}"
+            return f"{name}:  not set" + (f"  (found {detected})" if detected else "")
+        stable_found, lazer_found = detect_songs_folder(), detect_lazer_folder()
+        self.dialogs.append(MessageDialog("Beatmap folders", [
+            "Replays are shown with their maps, looked up in these folders (both can be set).",
+            row("osu!stable Songs", self.songs_folder, stable_found),
+            row("osu!lazer files", self.lazer_folder, lazer_found),
+            ("lazer: notes, hitsounds and analysis work; the music can't be found, so it plays silently.", DIM_TEXT)], [
+            Button("Close", lambda: None),
+            Button("osu!lazer…", lambda: self._folder_dialog("lazer", self.lazer_folder or lazer_found)),
+            Button("osu!stable…", lambda: self._folder_dialog("stable", self.songs_folder or stable_found),
+                   primary=True)]))
+
+    def _folder_dialog(self, which: str, value: Path | None):
+        lazer = which == "lazer"
+
         def set_folder(path):
-            p = Path(path).expanduser()
-            if not p.is_dir():
-                self.dialogs.append(MessageDialog("Folder not found", [str(p)]))
-                return
-            self.songs_folder = p
-            cfg.set("songs_folder", str(p))
+            if not path:                                    # empty: stop using it
+                p = None
+            else:
+                p = Path(path).expanduser()
+                if not p.is_dir():
+                    self.dialogs.append(MessageDialog("Folder not found", [str(p)]))
+                    return
+                if lazer != is_lazer_folder(p):
+                    self.dialogs.append(MessageDialog("That doesn't look right", [
+                        f"{p} doesn't look like {'lazer’s files folder' if lazer else 'a stable Songs folder'}.",
+                        ("lazer: the 'files' folder in lazer's data folder. stable: 'Songs' in the osu! folder.",
+                         DIM_TEXT)]))
+                    return
+            if lazer:
+                self.lazer_folder = p
+            else:
+                self.songs_folder = p
+            cfg.set("lazer_folder" if lazer else "songs_folder", str(p) if p else "")
+            self.toast("Beatmap folders saved", H300_COL)
             self._first_launch_examples()
-            self.toast("Songs folder set", H300_COL)
         self.dialogs.append(InputDialog(
-            "osu! Songs folder", "Your osu! Songs folder (stable), or lazer's files folder", set_folder,
-            value=str(self.songs_folder or ""), browse_kind="folder", ok_label="Save"))
+            "osu!lazer files folder" if lazer else "osu!stable Songs folder",
+            ("lazer's 'files' folder (in lazer's data folder; Settings → Open osu! folder)" if lazer
+             else "Your osu! Songs folder (osu! → Options → Open osu! folder → Songs)") + ". Empty: don't use it.",
+            set_folder, value=str(value or ""), browse_kind="folder", ok_label="Save"))
 
     def shortcuts_dialog(self):
         self.dialogs.append(MessageDialog("Keyboard shortcuts", [
             ("Anywhere", GOLD),
-            "Ctrl+O open a replay  ·  Ctrl+F find a replay of this profile  ·  Ctrl+P switch profile",
+            "Ctrl+O open a replay  ·  Ctrl+F find a replay of this profile  ·  Ctrl+N check for new replays",
+            "Ctrl+P switch profile",
             "Ctrl+I add a folder of replays  ·  Ctrl+Q quit  ·  F1 this list",
             ("Replay", GOLD),
             "Space play/pause  ·  ← → seek 5 s (Shift: 30 s)  ·  Home/End start/end  ·  , . speed  ·  [ ] note scroll",
@@ -1195,7 +1232,7 @@ class App:
         self.dialogs.append(MessageDialog("Taiko Replay Analyzer", [
             "Watch and analyze osu!taiko replays: timing, hands, playstyle and weak patterns.",
             (f"Profiles: {PROFILE_DIR}", DIM_TEXT),
-            (f"Songs folder: {self.songs_folder or 'not set'}", DIM_TEXT)]))
+            (f"Beatmaps: {' and '.join(str(f) for f in self.map_folders) or 'no folder set'}", DIM_TEXT)]))
 
     # ── new replays in the osu! folders ────────────────────────────────
 
@@ -1204,22 +1241,30 @@ class App:
         folders = []
         if self.songs_folder is not None:
             folders.append(self.songs_folder.parent / "Replays")
-        lazer = detect_lazer_folder()
+        lazer = self.lazer_folder or detect_lazer_folder()
         if lazer is not None:
             folders.append(lazer.parent / "exports")
         return [f for f in folders if f.is_dir()]
 
-    def check_new_replays(self, wait: bool = False):
-        """Look for new replays on a thread (wait: right here). The first look ever only sets the checkpoint."""
+    def check_new_replays(self, wait: bool = False, manual: bool = False):
+        """
+        Look for new replays on a thread (wait: right here). The first automatic look
+        only sets a checkpoint, so old replays aren't offered; a manual one before it
+        looks at every replay in the folders.
+        """
         if self._watching is not None and self._watching.is_alive():
             return
         self._last_watch = pygame.time.get_ticks()
+        folders = self.watch_folders()
+        if manual and not folders:
+            self.toast("No osu! replay folder found: set your beatmap folders (Tools)", DIM_TEXT)
+            return
         checked = cfg.get("replays_checked")
-        if not checked:
+        if not checked and not manual:
             cfg.set("replays_checked", str(time.time()))
             return
-        since = max(float(checked), self._inbox_newest)
-        folders = self.watch_folders()
+        since = max(float(checked or 0), self._inbox_newest)
+        self._watch_manual = manual
 
         def look():
             found, newest = new_replays(folders, since, ProfileManager().replay_md5s())
@@ -1239,6 +1284,9 @@ class App:
         known = {p for p, _ in self.inbox}
         self.inbox += [(p, r) for p, r in found if p not in known]
         self._inbox_newest = max(self._inbox_newest, newest)
+        if getattr(self, "_watch_manual", False) and not self.inbox:
+            self.toast("No new replays in " + " or ".join(f.name for f in self.watch_folders()), DIM_TEXT)
+        self._watch_manual = False
 
     def _handled_inbox(self):
         """The new replays were added or ignored: don't offer them again, even after a restart."""
@@ -1291,6 +1339,7 @@ class App:
     def _shortcut(self, event) -> bool:
         ctrl = event.mod & pygame.KMOD_CTRL
         keys = {pygame.K_o: self.open_replay_dialog, pygame.K_f: self.recent_replays_dialog,
+                pygame.K_n: lambda: self.check_new_replays(manual=True),
                 pygame.K_p: self.switch_profile_dialog, pygame.K_i: self.mass_add_dialog, pygame.K_q: self.quit}
         if ctrl and event.key in keys:
             keys[event.key]()
@@ -1328,7 +1377,10 @@ class App:
                 return True
         if self.inbox_rect and self.inbox_rect.collidepoint(event.pos):
             self.open_menu = None
-            self.inbox_dialog()
+            if self.inbox:
+                self.inbox_dialog()
+            else:
+                self.check_new_replays(manual=True)
             return True
         if self.switcher_rect and self.switcher_rect.collidepoint(event.pos):
             self.open_menu = None
@@ -1401,7 +1453,7 @@ class App:
         pygame.draw.rect(surf, BAR_BG, (0, 0, w, bh))
         pygame.draw.line(surf, LINE_COL, (0, bh - 1), (w, bh - 1))
         x = self.vs(14)
-        r = self.text(surf, "◆ Taiko Replay Analyzer", x, bh // 2, self.f_sm, ACCENT, "midleft")
+        r = self.text(surf, "♦ Taiko Replay Analyzer", x, bh // 2, self.f_sm, ACCENT, "midleft")
         x = r.right + self.vs(22)
         self.menu_rects = []
         for i, (title, _) in enumerate(self.menus):
@@ -1415,7 +1467,7 @@ class App:
 
         # Right: the profile switcher, and any running jobs
         name = self.profile["display_name"] if self.profile else "No profile"
-        img = self.f_sm.render(f"Profile:  {name}  ▾", True, TEXT_COL if self.profile else DIM_TEXT)
+        img = self.f_sm.render(f"Profile:  {name}  ▼", True, TEXT_COL if self.profile else DIM_TEXT)
         self.switcher_rect = pygame.Rect(0, self.vs(4), img.get_width() + self.vs(24), bh - self.vs(9))
         self.switcher_rect.right = w - self.vs(10)
         hover = self.switcher_rect.collidepoint(self.mouse)
@@ -1423,20 +1475,25 @@ class App:
         pygame.draw.rect(surf, LINE_COL, self.switcher_rect, 1, border_radius=self.vs(5))
         surf.blit(img, img.get_rect(center=self.switcher_rect.center))
         jx = self.switcher_rect.left - self.vs(10)
-        self.inbox_rect = None
-        if self.inbox:
-            n = len(self.inbox)
-            img = self.f_sm.render(f"⬇ {n} new replay{'s' if n != 1 else ''}", True, (14, 16, 24))
-            self.inbox_rect = pygame.Rect(0, self.vs(4), img.get_width() + self.vs(22), bh - self.vs(9))
-            self.inbox_rect.right = jx
-            pygame.draw.rect(surf, (255, 220, 110) if self.inbox_rect.collidepoint(self.mouse) else GOLD,
-                             self.inbox_rect, border_radius=self.vs(5))
-            surf.blit(img, img.get_rect(center=self.inbox_rect.center))
-            jx = self.inbox_rect.left - self.vs(10)
+        n = len(self.inbox)
+        looking = self._watching is not None and self._watching.is_alive()
+        text = (f"↓ {n} new replay{'s' if n != 1 else ''}" if n
+                else "↓ Looking for replays…" if looking else "↓ Check for new replays")
+        img = self.f_sm.render(text, True, (14, 16, 24) if n else DIM_TEXT if looking else TEXT_COL)
+        self.inbox_rect = pygame.Rect(0, self.vs(4), img.get_width() + self.vs(22), bh - self.vs(9))
+        self.inbox_rect.right = jx
+        hover = self.inbox_rect.collidepoint(self.mouse)
+        if n:
+            pygame.draw.rect(surf, (255, 220, 110) if hover else GOLD, self.inbox_rect, border_radius=self.vs(5))
+        else:
+            pygame.draw.rect(surf, HOVER_BG if hover else PANEL_BG, self.inbox_rect, border_radius=self.vs(5))
+            pygame.draw.rect(surf, LINE_COL, self.inbox_rect, 1, border_radius=self.vs(5))
+        surf.blit(img, img.get_rect(center=self.inbox_rect.center))
+        jx = self.inbox_rect.left - self.vs(10)
         jx -= self.vs(6)
         for job in self.jobs:
             pct = f"  {job.done * 100 // job.total}%" if job.total else ""
-            r = self.text(surf, self.fit(f"⟳ {job.title}{pct}", self.vs(420), self.f_xs), jx, bh // 2, self.f_xs,
+            r = self.text(surf, self.fit(f"● {job.title}{pct}", self.vs(420), self.f_xs), jx, bh // 2, self.f_xs,
                           GOLD, "midright")
             jx = r.left - self.vs(16)
 
@@ -1525,11 +1582,12 @@ class App:
         if mass_add:
             self.mass_add_dialog()
         self._first_launch_examples()
-        if self.songs_folder is None:
+        if not self.map_folders:
             self.dialogs.append(MessageDialog("Welcome", [
-                "Set your osu! Songs folder so replays can be shown with their maps.",
-                ("Tools → Songs folder… changes it later.", DIM_TEXT)], [
-                Button("Later", lambda: None), Button("Set Songs folder…", self.songs_folder_dialog, primary=True)]))
+                "Tell the app where your osu! beatmaps are (osu!stable's Songs folder, lazer's files folder, or both),",
+                "so replays can be shown with their maps.",
+                ("Tools → Beatmap folders… changes it later.", DIM_TEXT)], [
+                Button("Later", lambda: None), Button("Beatmap folders…", self.map_folders_dialog, primary=True)]))
         while self.running:
             dt = self.clock.tick(FPS) / 1000.0
             for event in pygame.event.get():

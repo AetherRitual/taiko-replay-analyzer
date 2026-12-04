@@ -8,7 +8,7 @@ Your profiles are stored outside the app folder (in `%APPDATA%\taiko-replay-anal
 2. Choose the folder that **contains** your current `taiko-replay-analyzer` folder. For example, if `run.bat` is in `Downloads\taiko-replay-analyzer\`, choose `Downloads`. Click **Extract**.
 3. When Windows asks, click **Replace the files in the destination**.
 
-Your Songs folder setting and the one-time setup (the `.venv` folder) are kept, so `run.bat` starts straight away. After an update that changes the analysis, rebuild the comparison players (**Tools → Build comparison players**) and your own data (**Profiles → Rebuild playstyle and pattern data**). The old `profiles.bat`, `mass-add.bat` and `build-peers.bat` aren't needed any more: everything is in the app's menus. You can delete them.
+Your beatmap folder settings and the one-time setup (the `.venv` folder) are kept, so `run.bat` starts straight away. After an update that changes the analysis, set up the example players again (**Tools → Set up the example players again**) and rebuild your own data (**Profiles → Rebuild playstyle and pattern data**). The old `profiles.bat`, `mass-add.bat` and `build-peers.bat` aren't needed any more: everything is in the app's menus. You can delete them.
 
 **Linux:** extract over the old folder the same way, e.g. `unzip -o taiko-replay-analyzer.zip -d <folder containing taiko-replay-analyzer>`. Profiles are in `~/.local/share/taiko-replay-analyzer/`.
 
@@ -51,18 +51,20 @@ Double-click **`run.bat`** whenever you want to use the analyzer. The app opens 
 - **Open a replay:** drag a `.osr` file onto the app window (or onto `run.bat`), or use **Replay → Open replay…**.
 - **Switch player:** the **Profile** button at the top right, or **Profiles → Switch profile…**.
 - **Add many replays at once:** drag a folder onto the window, or **Tools → Add a folder of replays…**.
-- **New replays:** the app watches your osu! `Replays` folder (and lazer's `exports`). When you save a new taiko replay (F2), a **⬇ new replays** button appears at the top right: add them all, open the newest, or ignore them.
+- **New replays:** the app watches your osu! `Replays` folder (and lazer's `exports`). When you save a new taiko replay (F2), the **↓ Check for new replays** button at the top right turns into **↓ new replays**: add them all, open the newest, or ignore them. Click the button (or `Ctrl+N`) to look right away. The first time, this finds every replay in those folders that isn't in a profile yet.
 
 **Where to get replays:**
 - **osu! (stable):** watch the replay and press **F2**. It's saved to the `Replays` folder in your osu! folder. To open that folder, go to osu! **Options** → **Open osu! folder**.
 - **osu!lazer:** right-click your score on the map's leaderboard → **Export**.
 
-**The first time,** it looks for your osu! Songs folder. If it can't find it, the app asks for it (**Tools → Songs folder…** changes it later):
-1. In osu! (stable), go to **Options** → **Open osu! folder** and open the **Songs** folder.
+**Beatmaps:** replays are shown with their maps, from osu!stable's **Songs** folder, osu!lazer's **files** folder, or both. Both are found automatically in their usual places; if they aren't, the app asks (**Tools → Beatmap folders…** changes them later):
+1. **osu!stable:** go to **Options** → **Open osu! folder** and open the **Songs** folder. **osu!lazer:** **Settings** → **Open osu! folder**, then the **files** folder inside it.
 2. Click the address bar at the top of that window and copy the path.
-3. In the app, click the path box and press **Ctrl+V**, or click **Browse…**, or drag the Songs folder onto the app window. Click **Save**.
+3. In the app, click the path box and press **Ctrl+V**, or click **Browse…**, or drag the folder onto the app window. Click **Save**.
 
-It is remembered in `config.txt`. A typical path is `C:\Users\YourName\AppData\Local\osu!\Songs`.
+They're remembered in `config.txt`. Typical paths: `C:\Users\YourName\AppData\Local\osu!\Songs` (stable), `C:\Users\YourName\AppData\Roaming\osu\files` (lazer).
+- The first time, the app indexes your beatmaps once: about 15 seconds for stable, about a minute for a big lazer folder. After that only new maps are read.
+- **lazer only:** notes, hitsounds and all the analysis work, but the **music doesn't play**. lazer stores song files under names only lazer itself can match to a map. A map that's in both folders plays its music from the stable copy.
 
 **Profiles:** a replay you open is saved to its player's profile. For a player without one, the app asks: create a profile, add the replay to an existing profile (e.g. your old username), or just view it.
 
@@ -70,9 +72,9 @@ It is remembered in `config.txt`. A typical path is `C:\Users\YourName\AppData\L
 
 | Menu | What's in it |
 |---|---|
-| **Replay** | Open a replay (`Ctrl+O`), find a replay of this profile (`Ctrl+F`), back to the replay or the profile, compare with another play of this map, remove this replay from the profile, quit (`Ctrl+Q`) |
+| **Replay** | Open a replay (`Ctrl+O`), find a replay of this profile (`Ctrl+F`), check for new replays (`Ctrl+N`), back to the replay or the profile, compare with another play of this map, remove this replay from the profile, quit (`Ctrl+Q`) |
 | **Profiles** | Switch profile (`Ctrl+P`), new profile, add another username to this profile, rebuild playstyle and pattern data, delete this profile |
-| **Tools** | Add a folder of replays (`Ctrl+I`), build the comparison players, set the Songs folder |
+| **Tools** | Add a folder of replays (`Ctrl+I`), set up the example players again, beatmap folders (osu!stable / lazer) |
 | **Help** | Keyboard shortcuts (`F1`) |
 
 Long jobs (adding many replays, rebuilding) show their progress; **Hide** keeps them running in the background (shown at the top right) while you keep using the app.
@@ -107,7 +109,7 @@ python3 -m venv .venv
 
 Works on X11 and Wayland, and the window can be resized freely. **Browse…** buttons need Tk (`python-tk` / `tk` package); without it, paste paths or drag files onto the window.
 
-The Songs folder is detected at `~/.local/share/osu-wine/osu!/Songs` (osu-wine) and `~/.local/share/osu/files` (lazer). Otherwise the app asks for it once, or you can pass `--songs <path>`.
+Beatmaps are found at `~/.local/share/osu-wine/osu!/Songs` (osu-wine) and `~/.local/share/osu/files` (lazer). Otherwise the app asks once, or you can pass `--songs <path>` (either kind of folder).
 
 ---
 
@@ -119,7 +121,7 @@ Everything is in the app. These command-line options are for scripts. Windows: `
 |---|---|
 | *(nothing)* | Open the app, at the profile you used last |
 | `replay.osr` | Open the app with this replay |
-| `--songs <path>` | Use this Songs folder (or lazer `files/` folder) for this run |
+| `--songs <path>` | Use this beatmap folder (stable `Songs` or lazer `files`) for this run |
 | `--portable` | Open replays without their beatmaps: playstyle from key presses only |
 | `--profile ["Name"]` | Open the app at this profile |
 | `--mass-add` | Open the app at *Add a folder of replays* |
@@ -149,9 +151,9 @@ They're kept in `profiles/profiles.db`. Profiles from older versions (one `.json
 ### Comparing with other players
 
 Pattern weak spots and the playstyle tab compare you with other players. Those players come from the `player profile replays` folder: one folder per player, about 90 replays each.
-Build them with **Tools → Build comparison players**. A player whose stored data was built from more of their replays (e.g. your own, from your profile) is kept as it is.
+The app sets them up by itself the first time it knows where your beatmaps are (in the background, a few minutes); each becomes a profile you can open. **Tools → Set up the example players again** redoes it, e.g. after you've added maps.
 
-Only replays whose maps are in your Songs folder can be used, and it takes a few minutes. Without comparison players everything still works, but weak spots are judged only against your own speed.
+Only replays whose maps are in your beatmap folders can be used, and it takes a few minutes. Without comparison players everything still works, but weak spots are judged only against your own speed.
 
 ---
 
@@ -165,11 +167,11 @@ Only replays whose maps are in your Songs folder can be used, and it takes a few
 - `[` `]` — note scroll speed
 - **Issues** tab (or `I`): everything worth a look in this replay (miss and 100 clusters, UR spikes, alternation breaks, off-style play, timing drift).
   - Chips at the top filter by kind. Minor alternation breaks, which cost no accuracy, are listed under Alt breaks.
-  - `↑` `↓` select an issue and `Enter` jumps there, or click one. **Play from there** starts playback; **⟲ Loop this part** repeats it.
+  - `↑` `↓` select an issue and `Enter` jumps there, or click one. **Play from there** starts playback; **↔ Loop this part** repeats it.
   - The detail card shows the notes in that part with their judgement and hand, its accuracy, UR, timing and speed against the whole replay, and what happened. Examples: what the keys did at each miss; whether the 100s were early or late; for an alternation break, how often you normally alternate at that speed.
   - The side panel lists the counts per kind; click one to open it in the tab
 - Click or drag the timeline (along the bottom, on every tab) to seek; drag the **Music** and **Hits** sliders for the song and hitsound volume (kept for next time, like the note scroll speed)
-- `L` — loop a part: press at the start, again at the end, and the playback repeats that part; once more stops it. The Issues tab's **⟲ Loop this part** loops an issue
+- `L` — loop a part: press at the start, again at the end, and the playback repeats that part; once more stops it. The Issues tab's **↔ Loop this part** loops an issue
 - **Accuracy by section** (right panel): accuracy for each eighth of the map, scaled to the map's own range. Click a bar to jump there; the outlined bar is where you are. Your UR is green when it beats your usual UR
 - Click **Data** / **Pattern Analysis** / **Key Overlay** to switch tabs. **Key Overlay** shows how long each key (K D D K) is held. A bar grows while a key is down, then scrolls up with its hold time in ms, like an osu! key overlay. A bar outlined in yellow hit a 100; a greyed bar hit no note; a red × is a missed note. Beside it: your combo, accuracy, 300/100/miss counts, keys per second, UR and average offset so far, the hands of the last notes, the latest judgements with their key and offset, and each key's median hold time
 - Above each note: its hit offset in ms (lavender = early 300, orange = late 300, yellow = 100, red = miss). Below it: the hand that hit it. An orange bracket under two notes marks a roll (same hand on a colour change); a pink ring marks an alternation break (same hand where you normally alternate)

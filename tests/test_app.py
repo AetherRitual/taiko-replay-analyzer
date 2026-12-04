@@ -194,7 +194,7 @@ def test_every_screen_draws_with_the_bar_menus_and_dialogs(app):
             app.open_menu = i
             app.frame(0.01)
         app.open_menu = None
-        for dialog in (app.shortcuts_dialog, app.about_dialog, app.songs_folder_dialog,
+        for dialog in (app.shortcuts_dialog, app.about_dialog, app.map_folders_dialog,
                        app.open_replay_dialog, app.switch_profile_dialog):
             dialog()
             app.frame(0.01)
@@ -209,8 +209,8 @@ def test_adding_a_folder_hashes_the_songs_folder_once(app, tmp_path, monkeypatch
     shutil.copy(FIXTURES / "duski.osr", folder / "c.osr")          # its map isn't in the Songs folder
 
     def no_search(*a, **k):
-        raise AssertionError("searched the Songs folder for one replay")
-    monkeypatch.setattr(app_shell, "find_beatmap_by_md5", no_search)
+        raise AssertionError("looked up one replay's map instead of using the batch's index")
+    monkeypatch.setattr(app_shell.BeatmapIndex, "find", no_search)
     app.mass_add(str(folder))
     _settle(app)
     done = app.dialogs[-1]
@@ -357,3 +357,39 @@ def test_example_players_wait_for_a_songs_folder(app, tmp_path):
     app.songs_folder = None
     app._first_launch_examples()
     assert not app.jobs and cfg.get("examples_built") == ""
+
+
+
+def test_the_check_button_looks_for_replays_and_says_when_there_are_none(app, tmp_path, monkeypatch):
+    folder = tmp_path / "Replays"
+    folder.mkdir()
+    monkeypatch.setattr(app, "watch_folders", lambda: [folder])
+    app.frame(0.01)
+    assert app.inbox_rect is not None                        # always in the bar
+    shutil.copy(FIXTURES / "replay.osr", folder / "old.osr")
+    app.check_new_replays(wait=True, manual=True)            # manual, before any checkpoint: every replay
+    assert [p.name for p, _ in app.inbox] == ["old.osr"]
+    app._handled_inbox()
+    app.check_new_replays(wait=True, manual=True)
+    assert app.inbox == [] and any(t[0].startswith("No new replays") for t in app.toasts)
+
+
+def test_beatmap_folders_can_be_stable_lazer_or_both(app, tmp_path):
+    lazer = tmp_path / "osu" / "files"
+    (lazer / "a" / "ab").mkdir(parents=True)
+    app.map_folders_dialog()
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "osu!lazer").rect)
+    app.dialogs[-1].field.value = str(app.songs_folder)       # a stable folder where lazer's goes
+    _key(app, pygame.K_RETURN)
+    assert app.dialogs[-1].title == "That doesn't look right" and app.lazer_folder is None
+    app.dialogs.clear()
+    app._folder_dialog("lazer", None)
+    app.dialogs[-1].field.value = str(lazer)
+    _key(app, pygame.K_RETURN)
+    assert app.lazer_folder == lazer and cfg.get("lazer_folder") == str(lazer)
+    assert app.map_folders == [app.songs_folder, lazer]
+    app._folder_dialog("stable", app.songs_folder)
+    app.dialogs[-1].field.value = ""                         # empty: don't use it
+    _key(app, pygame.K_RETURN)
+    assert app.map_folders == [lazer]

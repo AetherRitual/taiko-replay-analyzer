@@ -20,7 +20,7 @@ from osr_parser import parse_osr
 from osu_parser import parse_osu, find_beatmap_by_md5, detect_songs_folder, detect_lazer_folder
 from pattern_reader import read_patterns, DensityBucket
 from classifier import build_profile, label
-from mass_add import load_records, md5_index, osr_paths, player_runs
+from mass_add import is_lazer_folder, load_records, md5_index, osr_paths, player_runs
 from problems import find_replay_problems, find_weak_zones, compare_to_peers
 from profile import playstyle_for, save_playstyle
 import config as cfg
@@ -410,14 +410,19 @@ def main():
     pygame.mixer.init()
     screen = pygame.display.set_mode((1920, 1080), pygame.RESIZABLE | pygame.DOUBLEBUF)
     pygame.display.set_caption("Taiko Replay Analyzer")
-    songs_folder = None if args.portable else (
-        Path(args.songs) if args.songs
-        else cfg.get_songs_folder() or detect_songs_folder() or detect_lazer_folder())
-    if songs_folder is not None and not songs_folder.exists():
-        songs_folder = None
+    songs_folder = lazer_folder = None
+    if not args.portable:
+        if args.songs:   # either kind of folder
+            given = Path(args.songs)
+            if is_lazer_folder(given):
+                lazer_folder = given
+            else:
+                songs_folder = given
+        songs_folder = songs_folder or cfg.get_songs_folder() or detect_songs_folder()
+        lazer_folder = lazer_folder or cfg.get_lazer_folder() or detect_lazer_folder()
     try:
-        App(screen, songs_folder).run(replay=args.replay, profile_name=args.profile or None,
-                                      mass_add=args.mass_add)
+        App(screen, songs_folder, lazer_folder).run(replay=args.replay, profile_name=args.profile or None,
+                                                    mass_add=args.mass_add)
     except Exception:
         _write_crash_log()
         raise
