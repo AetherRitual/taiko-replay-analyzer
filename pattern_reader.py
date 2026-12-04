@@ -300,7 +300,7 @@ def _was_hit_double(note_kind: str, key_mask: int) -> bool:
 # ---------------------------------------------------------------------------
 
 from osu_parser import NOTE_DON, NOTE_KAT  # noqa: E402
-from analyzer import _match_hits_to_notes, _filter_gameplay_hits, HIT_MISS  # noqa: E402
+from analyzer import _match_hits_to_notes, _filter_gameplay_hits, is_lazer_replay, HIT_MISS  # noqa: E402
 
 
 def read_patterns(
@@ -322,7 +322,7 @@ def read_patterns(
       3. Return the record list in note order (same order as beatmap hit objects).
     """
     events  = _filter_gameplay_hits(replay.hit_events)
-    results = _match_hits_to_notes(events, beatmap, replay.mods)
+    results = _match_hits_to_notes(events, beatmap, replay.mods, is_lazer_replay(replay))
 
     # --- Stream links (§3.2) and segmentation (§3.3) ---
     note_times = [r.note.time for r in results]

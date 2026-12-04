@@ -1,8 +1,8 @@
-"""Tests for hit judging — spec §2.1 (osu!stable taiko rules)."""
+"""Tests for hit judging — spec §2.1 (osu!stable taiko rules, and where osu!lazer differs)."""
 import math
 
 from analyzer import _match_hits_to_notes, HIT_300, HIT_100, HIT_MISS, BIG_NOTE_WINDOW
-from osr_parser import HitEvent, KEY_M1, KEY_M2, KEY_K1
+from osr_parser import HitEvent, KEY_M1, KEY_M2, KEY_K1, KEY_K2
 from osu_parser import HitObject, NOTE_DON, NOTE_KAT, NOTE_ROLL, hit_windows_for_od
 
 GREAT, OK, MISS = hit_windows_for_od(7.0)   # 29, 68, 85
@@ -28,8 +28,8 @@ def _press(t, keys=KEY_M1):
     return HitEvent(t, keys, keys)
 
 
-def _results(beatmap, *events):
-    return [r.result for r in _match_hits_to_notes(list(events), beatmap)]
+def _results(beatmap, *events, lazer=False):
+    return [r.result for r in _match_hits_to_notes(list(events), beatmap, lazer=lazer)]
 
 
 def test_windows_follow_osu_interpolation():
@@ -105,3 +105,28 @@ def test_misses_have_no_offset_or_key():
     m = _Map(_don(1000))
     [r] = _match_hits_to_notes([_press(1000, KEY_M2)], m)
     assert r.result == HIT_MISS and math.isnan(r.offset) and r.hit_time == -1 and r.key_used == 0
+
+
+def test_lazer_late_press_outside_the_100_window_goes_to_the_next_note():
+    m = _Map(_don(1000), _don(1080))
+    late = _press(1000 + OK)                  # past the 100 window, inside the miss window
+    assert _results(m, late) == [HIT_MISS, HIT_MISS]               # stable: a miss, and 1080 is never hit
+    assert _results(m, late, lazer=True) == [HIT_MISS, HIT_300]    # lazer: it hits 1080, 12ms early
+
+
+def test_lazer_early_press_inside_the_miss_window_is_still_a_miss():
+    m = _Map(_don(1000))
+    assert _results(m, _press(1000 - OK), lazer=True) == [HIT_MISS]
+
+
+def test_lazer_only_the_first_press_in_a_frame_hits_a_note():
+    m = _Map(_kat(1000), _don(1040))
+    kat, don = _press(1020, KEY_M2), _press(1020, KEY_K1)       # two frames with the same time
+    assert _results(m, kat, don) == [HIT_300, HIT_300]
+    assert _results(m, kat, don, lazer=True) == [HIT_300, HIT_MISS]
+
+
+def test_lazer_big_note_second_key_in_the_same_frame_still_counts():
+    m = _Map(_kat(1000), _don(1100, big=True), _don(1150))
+    events = [_press(1000, KEY_K2), _press(1100), _press(1100, KEY_K1), _press(1150)]
+    assert _results(m, *events, lazer=True) == [HIT_300, HIT_300, HIT_300]

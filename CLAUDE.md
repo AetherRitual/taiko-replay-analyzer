@@ -10,7 +10,7 @@ Single-developer hobby project. Python 3.11+, pygame 2.x, no other runtime deps.
 
 ## Current state
 
-The codebase is mid-rewrite. Replay parsing, beatmap parsing and UR computation are correct as far as we know. Hit judging (windows and note matching, spec §2.1) was rewritten on 2026-10-19 to osu!stable's rules. It reproduces the game's own 300/100/miss counts for 971 of 988 corpus replays (`pytest -m corpus` checks ≥97%). Check any judging change against that. The **playstyle detection and pattern analysis are being rewritten from scratch** because the original implementation was assembled by trial-and-error threshold tuning and produces unreliable classifications.
+The codebase is mid-rewrite. Replay parsing, beatmap parsing and UR computation are correct as far as we know. Hit judging (windows and note matching, spec §2.1) was rewritten on 2026-10-19 to osu!stable's rules. It reproduces the game's own 300/100/miss counts for 971 of 988 corpus replays (`pytest -m corpus` checks ≥97%). Check any judging change against that. Replays recorded by osu!lazer follow two extra rules (spec §2.1 item 6, added 2026-10-21); all 7 lazer replays on hand match. The **playstyle detection and pattern analysis are being rewritten from scratch** because the original implementation was assembled by trial-and-error threshold tuning and produces unreliable classifications.
 
 A formal spec for the rewrite exists at `docs/playstyle-detection.md`. **Read it before doing anything in `analyzer.py` or pattern-related code.** Every change to playstyle / pattern code must trace back to a section of the spec.
 

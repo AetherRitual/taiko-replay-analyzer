@@ -98,6 +98,13 @@ The pattern layer consumes:
    - Don and kat pressed in the same frame do nothing.
    - Presses during a drumroll or denden (spinner) go to it, not to notes.
 5. **Big notes:** one press judges the note. A second press of the same colour less than `BIG_NOTE_WINDOW` (30) ms after it is part of the same note, and doesn't go to the next one.
+6. **osu!lazer replays** (replay version ≥ 30000000) are judged with the same rules and windows, except for two:
+   - **A note is missed once its late 100 window passes.** A later press doesn't miss it but goes to the next note. Early presses inside the miss window are still misses.
+   - **Only the first press in a frame hits a note.** Lazer records each key change as its own frame, so two presses in one frame are two frames with the same time. The note the first press judged takes the others, except a big note's second key, which still counts for the big note.
+
+   Lazer exports of scores set on stable keep their stable version and their stable rules.
+
+   *Evidence (2026-10-21):* the 7 lazer replays available, from client 2026.1005.0. With stable rules, 3 reproduce the game's counts. With these two rules, all 7 do. The late-100 rule alone fixes 2, the same-frame rule alone fixes the other 2. One of them is a tester's report: Sugar Loli [7LOLI], header 4 misses, the viewer showed 3. Kat then don were pressed at 52862 ms; the don was meant for the note at 52867 ms, and lazer missed it. Unrounded windows with `≤` match 0 of the 4 failing replays, so lazer's windows are the truncated stable ones. Ignoring early presses outside the 100 window instead of missing them changes no judgement in these replays, so stable's rule is kept.
 
 Produces a `NoteResult` per note: `(note, result, offset, hit_time, key_used, note_index)`. A miss has no offset, hit time or key, even when a press caused it. **This is the input to the pattern layer.**
 

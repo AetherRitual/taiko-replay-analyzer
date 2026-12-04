@@ -17,6 +17,7 @@ HIT_MISS = "miss"
 
 # A big note's second key must come less than this many ms after the first (osu! wiki)
 BIG_NOTE_WINDOW = 30
+LAZER_REPLAY_VERSION = 30000000   # osu!lazer writes replay versions from here up
 
 
 @dataclass
@@ -110,8 +111,13 @@ def _filter_gameplay_hits(events: List[HitEvent]) -> List[HitEvent]:
     return gameplay
 
 
+def is_lazer_replay(replay: OsrReplay) -> bool:
+    """Recorded by osu!lazer, which judges a little differently (spec §2.1)."""
+    return replay.version >= LAZER_REPLAY_VERSION
+
+
 def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
-                         mods: int = 0) -> List[NoteResult]:
+                         mods: int = 0, lazer: bool = False) -> List[NoteResult]:
     """
     Judge the replay as osu!stable taiko does (spec §2.1). Presses go, in time order,
     to the earliest note not yet judged: a wrong colour is a miss, and so is a press
@@ -119,6 +125,10 @@ def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
     waiting when its late miss window passes is a miss. Don + kat in one frame does
     nothing, presses during drumrolls/dendens go to them, and a big note's second
     key less than BIG_NOTE_WINDOW ms later belongs to that note.
+
+    `lazer` judges as osu!lazer does: a note is missed once its late 100 window
+    passes, so a later press goes on to the next note, and only the first press in
+    a frame (same ms) hits a note.
     """
     great_ms, good_ms, miss_ms = beatmap.hit_windows(mods)
     notes = [n for n in beatmap.hit_objects if n.kind in (NOTE_DON, NOTE_KAT)]
@@ -127,6 +137,7 @@ def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
     judged: List[Optional[tuple]] = [None] * len(notes)   # (result, event) per note
     nxt = 0
     big_hit: Optional[tuple] = None   # (time, colour) of a big note hit with one key
+    last_hit_t = None                 # time of the last press that judged a note
 
     for ev in events:  # chronological
         kt = _key_type(ev.new_keys)
@@ -134,8 +145,9 @@ def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
             continue   # don + kat in one frame does nothing
         colour = NOTE_DON if kt in ("don", "big_don") else NOTE_KAT
 
-        # Notes whose late miss window has passed are misses
-        while nxt < len(notes) and ev.t - notes[nxt].time > miss_ms:
+        # Notes whose late miss window (lazer: 100 window) has passed are misses
+        while nxt < len(notes) and (ev.t - notes[nxt].time > miss_ms
+                                    or lazer and ev.t - notes[nxt].time >= good_ms):
             if judged[nxt] is None:
                 judged[nxt] = (HIT_MISS, None)
             nxt += 1
@@ -143,6 +155,8 @@ def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
         if big_hit is not None and ev.t - big_hit[0] < BIG_NOTE_WINDOW and colour == big_hit[1]:
             big_hit = None
             continue   # the big note's second key
+        if lazer and ev.t == last_hit_t:
+            continue   # the note hit in this frame takes it
         k = bisect.bisect_right(span_starts, ev.t) - 1
         if k >= 0 and ev.t <= spans[k][1]:
             continue   # a drumroll or denden takes it
@@ -162,6 +176,7 @@ def _match_hits_to_notes(events: List[HitEvent], beatmap: BeatmapInfo,
         else:
             result = HIT_MISS
         judged[nxt] = (result, ev)
+        last_hit_t = ev.t
         if note.is_big and result != HIT_MISS and kt in ("don", "kat"):
             big_hit = (ev.t, colour)
         nxt += 1
@@ -332,7 +347,7 @@ def _compute_section_stats(results: List[NoteResult], beatmap: BeatmapInfo, n_se
 
 def analyze(replay: OsrReplay, beatmap: BeatmapInfo) -> AnalysisResult:
     events = _filter_gameplay_hits(replay.hit_events)
-    results = _match_hits_to_notes(events, beatmap, replay.mods)
+    results = _match_hits_to_notes(events, beatmap, replay.mods, is_lazer_replay(replay))
     ur, mean_offset = _compute_ur(results)
     local_ur = _compute_local_ur(results)
     early_rate = sum(1 for r in results if r.is_great and r.offset < 0) / max(1, len([r for r in results if r.is_great]))
