@@ -2002,7 +2002,7 @@ class Viewer:
             for x in (ax, bx) if self._loop else (ax,):
                 pygame.draw.line(surf, ACCENT, (x, ty - self.vs(8)), (x, ty + th + self.vs(8)), 2)
             secs = lambda ms: f"{int(ms // 60000)}:{ms / 1000 % 60:04.1f}"
-            text = (f"⟲ loop {secs(a)}–{secs(b)}   [L] stop" if self._loop
+            text = (f"↔ loop {secs(a)}–{secs(b)}   [L] stop" if self._loop
                     else f"loop from {secs(a)}: press [L] at the end")
             self._txt(surf, text, ax, ty - self.vs(26), self.f_xs, ACCENT)
         cx = max(tx, min(tx + tw, self._timeline_x(self.game_time)))
@@ -2024,7 +2024,7 @@ class Viewer:
         pad   = self.vs(8)
 
         # --- Play / Pause button ---
-        lbl_pp  = "▶ Play" if not self.playing else "⏸ Pause"
+        lbl_pp  = "► Play" if not self.playing else "|| Pause"
         pp_s    = self.f_md.render(lbl_pp, True, TEXT_COL)
         pp_w    = pp_s.get_width() + pad * 2
         pp_rect = pygame.Rect(self.vx(TIMELINE_X), row1, pp_w, btn_h)
@@ -2393,8 +2393,8 @@ class Viewer:
     # Issue kinds: (name, icon, colour)
     ISSUE_KINDS = {
         "miss_cluster":    ("Misses",       "●", MISS_COL),
-        "hundred_cluster": ("100 clusters", "◐", H100_COL),
-        "high_ur":         ("UR spikes",    "⚡", (255, 160, 90)),
+        "hundred_cluster": ("100 clusters", "○", H100_COL),
+        "high_ur":         ("UR spikes",    "≈", (255, 160, 90)),
         "alt_break":       ("Alt breaks",   "×", BREAK_COL),
         "off_style":       ("Off-style",    "≠", GOLD),
         "timing_drift":    ("Timing",       "→", (180, 160, 255)),
@@ -2568,8 +2568,8 @@ class Viewer:
 
         # Buttons
         bx = x0
-        for key, label in (("jump", "Jump there  [Enter]"), ("play", "▶ Play from there"),
-                           ("loop", "⟲ Loop this part")):
+        for key, label in (("jump", "Jump there  [Enter]"), ("play", "► Play from there"),
+                           ("loop", "↔ Loop this part")):
             if whole:
                 break
             img = self.f_sm.render(label, True, TEXT_COL)
