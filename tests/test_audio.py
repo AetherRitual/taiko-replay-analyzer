@@ -8,8 +8,9 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 import pygame
 import pytest
 
-from audio import (BASE_FREQ, HITSOUND_FILES, MASTER_VOLUME, SONG_CHANNEL, HitScheduler,
-                   HitSounds, SongPlayer)
+import audio
+from audio import (BASE_FREQ, CHUNK_MS, HITSOUND_FILES, MASTER_VOLUME, SNAP_MS, SONG_CHANNEL, HitScheduler,
+                   HitSounds, SilentSong, SongPlayer, _resync)
 
 
 @pytest.fixture
@@ -148,3 +149,71 @@ def test_nothing_plays_after_stop():
     time.sleep(0.06)
     sched.close()
     assert rec.played == []
+
+
+def test_position_resyncs_to_the_audio_at_every_chunk(song, monkeypatch):
+    # The clock follows the samples actually played, not the wall clock: a lag in
+    # the audio (an underrun, a slower sound card) can't add up over a long song
+    monkeypatch.setattr(audio, "CHUNK_MS", 200)
+    player = SongPlayer(song)
+    player.play(0, 1.0)
+    end = time.perf_counter() + 0.75
+    while time.perf_counter() < end:      # like frames: the clock is read all the time
+        player.position_ms()
+        time.sleep(0.002)
+    assert player.resyncs >= 2
+    # at a chunk start plus the time since it started: within the chunk playing,
+    # however far the audio is behind the wall clock (the test driver is ~20% slow)
+    pos = player.position_ms()
+    assert player.resyncs * 200 <= pos <= (player.resyncs + 1) * 200 + 20
+    assert pygame.mixer.Channel(SONG_CHANNEL).get_sound() is player._sound
+
+
+def test_small_clock_errors_are_absorbed_over_the_next_chunk_not_jumped():
+    # The chunk start is only seen once per mixer buffer, so each one is a few ms
+    # off: jumping to it would make the notes hitch every chunk
+    for error in (-SNAP_MS, -6.0, 0.0, 6.0, SNAP_MS):
+        start, speed = _resync(10_000.0, 10_000.0 + error)
+        assert start == 10_000.0                                 # no jump
+        assert start + CHUNK_MS * speed == pytest.approx(10_000.0 + error + CHUNK_MS)
+        assert speed > 0                                         # never backwards
+
+
+def test_big_clock_errors_are_jumped():
+    # an underrun: the audio is far behind, catching up slowly would be wrong for seconds
+    assert _resync(10_000.0, 10_000.0 - SNAP_MS - 1) == (10_000.0 - SNAP_MS - 1, 1.0)
+    assert _resync(10_000.0, 10_000.0 + SNAP_MS + 1) == (10_000.0 + SNAP_MS + 1, 1.0)
+
+
+def test_song_plays_to_its_end_across_chunks(song, monkeypatch):
+    monkeypatch.setattr(audio, "CHUNK_MS", 300)
+    player = SongPlayer(song)
+    player.play(1500, 1.0)                # 500 ms left: two chunks
+    end = time.perf_counter() + 0.9
+    while time.perf_counter() < end and player.busy():
+        player.position_ms()
+        time.sleep(0.002)
+    assert not player.busy()
+
+
+def test_silent_song_keeps_time_at_any_rate():
+    song = SilentSong(1000.0)
+    assert not song.busy() and song.position_ms() is None
+    song.play(200.0, 1.5)
+    time.sleep(0.1)
+    assert song.position_ms() == pytest.approx(350, abs=40)
+    song.stop()
+    assert not song.busy()
+
+
+def test_stop_silences_the_song_at_once(song, monkeypatch):
+    # Stopping a channel starts the chunk queued behind it; that one must stop too
+    monkeypatch.setattr(audio, "CHUNK_MS", 300)
+    player = SongPlayer(song)
+    player.play(0, 1.0)
+    time.sleep(0.05)
+    player.stop()
+    channel = pygame.mixer.Channel(SONG_CHANNEL)
+    assert not channel.get_busy()
+    time.sleep(0.1)
+    assert not channel.get_busy() and player.position_ms() is None

@@ -4,6 +4,7 @@ with and without stored playstyle data. They check that drawing doesn't crash,
 not what it looks like.
 """
 import os
+import time
 from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -187,14 +188,17 @@ def test_hit_notes_play_their_colour_hitsound(screen, fixture_replay, fixture_be
     v = _viewer(screen, fixture_replay, fixture_beatmap)
     played = []
     v._hitsounds.play = played.append
-    v._seek(0.0)
+    hits = [r for r in v.analysis.note_results if r.note.kind in (NOTE_DON, NOTE_KAT) and not r.is_miss]
+    v._seek(hits[0].hit_time - 100.0)
     v.playing = True
-    for _ in range(60 * 20):          # 20 s of playback
-        v._advance(1 / 60)
-    judged = [r for r in v.analysis.note_results[:v._flash_idx]
-              if r.note.kind in (NOTE_DON, NOTE_KAT)]
-    assert played == [r.note.kind for r in judged if not r.is_miss]
-    assert set(played) == {NOTE_DON, NOTE_KAT}
+    v._start_audio()
+    end = time.perf_counter() + 1.5           # real time: the hitsound thread runs on the song clock
+    while time.perf_counter() < end:
+        v._advance(0.004)
+        time.sleep(0.004)
+    v._stop_audio()
+    assert len(played) >= 3
+    assert played == [r.note.kind for r in hits][:len(played)]
 
 
 def test_volume_sliders_are_independent_and_kept_for_next_time(screen, fixture_replay, fixture_beatmap):
@@ -717,3 +721,9 @@ def test_progress_tab_draws_the_history(screen, fixture_replay, fixture_beatmap)
     assert len(pv._stored.history) == 3
     pv._active_tab = _TABS.index("Progress")
     pv._draw(screen)
+
+
+def test_a_map_without_its_song_file_still_plays_hitsounds(screen, fixture_replay, fixture_beatmap):
+    v = _viewer(screen, fixture_replay, fixture_beatmap)       # the fixture map has no audio file
+    assert v.music_missing and v._scheduler is not None
+    v._render()                                               # the header says why there's no music

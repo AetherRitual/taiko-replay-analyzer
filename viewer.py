@@ -15,7 +15,7 @@ from osr_parser import OsrReplay, KEY_M1, KEY_M2, KEY_K1, KEY_K2
 from osu_parser import BeatmapInfo, NOTE_DON, NOTE_KAT, NOTE_ROLL, NOTE_SPIN, rate_adjusted_od
 from analyzer import AnalysisResult, HIT_300, HIT_100, HIT_MISS, ProblemSection
 from skin import SkinLoader, DEFAULT_SKIN
-from audio import HitScheduler, HitSounds, SongPlayer
+from audio import HitScheduler, HitSounds, SilentSong, SongPlayer
 from profile import MAX_CHART_BPM, MIN_CHART_BPM
 from classifier import (label as playstyle_label, main_style,
                         ROLL_RATE, FULL_ALT_GAP_ALT, SINGLETAP_BAND_ALT, MAIN_HAND_BIAS)
@@ -383,7 +383,8 @@ class Viewer:
 
         # Audio
         self.audio_loaded    = False
-        self._song: SongPlayer | None = None
+        self._song: SongPlayer | SilentSong | None = None
+        self.music_missing   = False   # the map has no song file: notes and hitsounds only
         self._hitsounds = HitSounds()
         self._scheduler: HitScheduler | None = None   # hitsounds on the song clock
         self.audio_start_gt  = float(-beatmap.audio_lead_in)
@@ -637,6 +638,12 @@ class Viewer:
                 self.audio_loaded = True
             except Exception as e:
                 print(f"[audio] {e}")
+        if not self.audio_loaded and self.beatmap.hit_objects:
+            # No song file (lazer keeps songs under names only lazer knows): play
+            # silently on the same clock, so the hitsounds still come in time
+            self._song = SilentSong(self.song_end_ms - self.audio_start_gt)
+            self.audio_loaded = True
+            self.music_missing = True
         if self.audio_loaded:
             hits = sorted((r.hit_time - self.audio_start_gt, r.note.kind)
                           for r in self.analysis.note_results
@@ -767,8 +774,6 @@ class Viewer:
             check_t = r.hit_time if not r.is_miss else r.note.time
             if check_t <= self.game_time:
                 self.flashes.append(HitFlash(int(self.game_time), r.result, r.offset))
-                if r.result != HIT_MISS and self._scheduler is None:
-                    self._hitsounds.play(r.note.kind)   # no song: the scheduler isn't running
                 self._flash_idx += 1
             else:
                 break
@@ -836,10 +841,13 @@ class Viewer:
         while self.f_lg.size(title)[0] > max_w and len(title) > 8:
             title = title[:-2].rstrip() + "…"
         self._txt(surf, title, self.vs(14), title_y, self.f_lg)
+        notes = []
         if rate != 1.0:
-            warn = f"Map is {rate:.2f}×: set Speed to {rate:.2f}× to watch it in real time"
-            self._txt(surf, warn, self.vs(14), self.vy(36),
-                      self.f_sm, (255, 180, 50))
+            notes.append(f"Map is {rate:.2f}×: set Speed to {rate:.2f}× to watch it in real time")
+        if self.music_missing:
+            notes.append("No music: the song file isn't next to the map (lazer keeps songs where only it can find them)")
+        if notes:
+            self._txt(surf, "   ·   ".join(notes), self.vs(14), self.vy(36), self.f_sm, (255, 180, 50))
 
         # -- Lane background (only within the gameplay column) --
         cy  = self.vy(LANE_CY)
