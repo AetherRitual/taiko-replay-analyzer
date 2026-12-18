@@ -48,10 +48,10 @@ def test_issues_can_be_practised_unless_they_are_about_the_whole_replay(folders,
         ("Misses", False, True), ("Off-style", True, False)]
 
 
-def test_practice_writes_the_diff_next_to_the_map(folders, capsys):
+def test_practice_packs_the_diff_for_osu_to_import(folders, capsys):
     code, out = _run(capsys, "practice", FIXTURES / "replay.osr", 60000, 65000)
     assert code == 0 and out["speed"] is None and out["notes"] > 0
-    assert Path(out["path"]).parent == folders / "768440 BlackY - Nobodyknows Eden"
+    assert Path(out["path"]) == folders / "768440 BlackY - Nobodyknows Eden.osz" and out["importing"] is False
     assert "(practice 1:00-1:05)" in out["version"]
 
 

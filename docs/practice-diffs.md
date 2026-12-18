@@ -5,7 +5,7 @@
 
 ## §1 Purpose
 
-A problem found in a replay (an issue in the viewer's Issues tab) is a part of a map worth practising. A **practice diff** is a copy of that map's difficulty that keeps only that part, with context around it, saved next to the original so osu! lists it in the same beatmap set.
+A problem found in a replay (an issue in the viewer's Issues tab) is a part of a map worth practising. A **practice diff** is a copy of that map's difficulty that keeps only that part, with context around it, imported into the map's folder so osu! lists it in the same beatmap set.
 
 ## §2 The part
 
@@ -28,12 +28,19 @@ Everything else stays byte for byte: audio file, timing points (all of them, inc
 
 **Mods** are not baked in. A part from a DT replay is played with DT, and the confirmation says so.
 
-## §4 The file
+## §4 Getting it into osu!stable
 
-- Saved in the original's folder as `Artist - Title (Creator) [Version].osu`, the name osu! itself uses, with the characters Windows doesn't allow in file names removed.
-- The same part made twice gives the same name, and the file is overwritten.
-- Only maps in an osu!stable `Songs` folder can get practice diffs. Lazer's `files` folder is a hash store lazer manages itself, and files added to it aren't seen.
-- osu!stable picks up new difficulties when the song select is refreshed (F5).
+osu!stable doesn't notice a new `.osu` in a map folder it already knows: at startup it only compares the number of entries directly in `Songs`, and otherwise only a full rescan (F5) finds it. What it does pick up is an `.osz`. So the diff is packed as one:
+
+- **The archive:** `Songs/<map folder>.osz`, holding just the new `.osu`. osu! unpacks it into the existing folder of that name, keeps what's there, and deletes the archive.
+- **osu! running:** the archive is opened in it (`osu-wine --osuhandler`). osu! imports it at once and goes to the map, from the menu or song select.
+- **osu! closed:** the archive waits in `Songs`; osu! imports it when it next starts or opens song select. More diffs of the same map made meanwhile are added to the same archive.
+- **Folder names with dots:** osu! drops the dots when it unpacks, so the diff would land in a new folder without a song. Its archive therefore also holds the song and the background.
+- **File name:** `Artist - Title (Creator) [Version].osu`, the name osu! itself uses, with the characters Windows doesn't allow removed, and the part before `[Version]` cut so folder + file stay within 230 characters (Windows' path limit).
+- The same part made twice gives the same file.
+- Only maps in an osu!stable `Songs` folder can get practice diffs, not lazer's hash store.
+
+Verified 2026-12-18 against osu!stable b20261118.1 in an isolated copy.
 
 ## §5 Thresholds
 

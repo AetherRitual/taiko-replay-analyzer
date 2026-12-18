@@ -24,7 +24,7 @@ from app import load_replay, new_replays, watch_folders
 from osr_parser import parse_osr
 from osu_parser import detect_lazer_folder, detect_songs_folder
 from pattern_stats import describe, find_pattern_weakness
-from practice import can_practice, write_practice_diff
+from practice import can_practice, import_into_osu, write_practice_diff
 from problems import find_weak_zones
 from profile import ProfileManager, playstyle_for
 from viewer import WHOLE_REPLAY_KINDS, Viewer, replay_issues
@@ -151,6 +151,7 @@ def practice(osr: Path, start_ms: float, end_ms: float) -> dict:
     rate = loaded.replay.mod_rate
     diff = write_practice_diff(loaded.osu_path, start_ms, end_ms, rate)
     return {"ok": True, "version": diff.version, "notes": diff.notes, "path": str(diff.path),
+            "importing": import_into_osu(diff.path),
             "speed": None if rate == 1.0 else "DT" if rate > 1 else "HT"}
 
 

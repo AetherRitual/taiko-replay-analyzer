@@ -2,6 +2,7 @@
 import os
 import shutil
 import time
+import zipfile
 from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -104,7 +105,7 @@ def test_viewer_p_goes_to_the_profile_and_back(app):
     assert isinstance(app.screen, Viewer)
 
 
-def test_an_issue_becomes_a_practice_diff_next_to_the_map(app):
+def test_an_issue_becomes_a_practice_diff(app):
     app.open_path(str(FIXTURES / "replay.osr"))
     _settle(app)
     app.frame(0.01)
@@ -115,8 +116,9 @@ def test_an_issue_becomes_a_practice_diff_next_to_the_map(app):
     v._open_issues(None)
     app.frame(0.01)
     _click(app, v._issue_btns["practice"].move(*v.origin))
-    made = [p for p in app.songs_folder.glob("*.osu") if p.name != "map.osu"]
-    assert len(made) == 1 and "practice 1:00-1:05" in made[0].read_text(encoding="utf-8")
+    made = app.songs_folder.with_name(app.songs_folder.name + ".osz")   # the test's map sits right in Songs
+    with zipfile.ZipFile(made) as z:
+        assert "practice 1:00-1:05" in z.read(z.namelist()[0]).decode("utf-8")
     assert app.dialogs[-1].title == "Practice diff ready"
 
 

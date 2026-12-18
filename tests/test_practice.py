@@ -1,11 +1,13 @@
 """Practice difficulties — docs/practice-diffs.md."""
 import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
 
+import practice
 from osu_parser import parse_osu
-from practice import (CONTEXT_S, can_practice, cut_practice, practice_version,
+from practice import (CONTEXT_S, can_practice, cut_practice, import_into_osu, practice_version,
                       practice_window, write_practice_diff)
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -97,17 +99,27 @@ def test_version_names_the_problem_part():
     assert practice_version("Inner Oni", 27_586, 27_666) == "Inner Oni (practice 0:27)"
 
 
-def test_written_diff_is_a_playable_map_next_to_the_original(tmp_path):
-    folder = tmp_path / "768440 BlackY - Nobodyknows Eden"
-    folder.mkdir()
-    original = folder / "BlackY - Nobodyknows Eden (namaniku) [Inner Oni].osu"
-    shutil.copy(FIXTURES / "map.osu", original)
+SET = "768440 BlackY - Nobodyknows Eden"
 
+
+def _map(songs, folder=SET):
+    (songs / folder).mkdir()
+    original = songs / folder / "BlackY - Nobodyknows Eden (namaniku) [Inner Oni].osu"
+    shutil.copy(FIXTURES / "map.osu", original)
+    return original
+
+
+def test_written_diff_is_a_playable_map_packed_for_the_maps_folder(tmp_path):
+    original = _map(tmp_path)
     diff = write_practice_diff(original, 60000, 65000, 1.0)
 
-    assert diff.path.parent == folder
-    assert diff.path.name == "BlackY - Nobodyknows Eden (namaniku) [Inner Oni (practice 100-105)].osu"
-    beatmap = parse_osu(diff.path)
+    # stable imports an .osz from Songs into the folder of the same name
+    assert diff.path == tmp_path / f"{SET}.osz"
+    name = "BlackY - Nobodyknows Eden (namaniku) [Inner Oni (practice 100-105)].osu"
+    with zipfile.ZipFile(diff.path) as z:
+        assert z.namelist() == [name]
+        z.extractall(original.parent)
+    beatmap = parse_osu(original.parent / name)
     assert beatmap.version == "Inner Oni (practice 1:00-1:05)"
     assert beatmap.beatmap_id == 0
     times = [h.time for h in beatmap.hit_objects]
@@ -115,14 +127,48 @@ def test_written_diff_is_a_playable_map_next_to_the_original(tmp_path):
     assert min(times) >= 45000 and max(times) <= 80000
     assert beatmap.timing_points == parse_osu(original).timing_points
     assert original.read_bytes() == (FIXTURES / "map.osu").read_bytes()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [SET, f"{SET}.osz"]   # nothing half-written left
 
 
-def test_making_the_same_part_twice_overwrites_it(tmp_path):
-    original = tmp_path / "map.osu"
-    shutil.copy(FIXTURES / "map.osu", original)
-    a = write_practice_diff(original, 60000, 65000, 1.0)
-    b = write_practice_diff(original, 60000, 65000, 1.0)
-    assert a.path == b.path and len(list(tmp_path.glob("*.osu"))) == 2
+def test_diffs_waiting_for_import_share_the_archive(tmp_path):
+    original = _map(tmp_path)
+    for start, end in ((60000, 65000), (90000, 95000), (60000, 65000)):
+        diff = write_practice_diff(original, start, end, 1.0)
+    with zipfile.ZipFile(diff.path) as z:
+        assert len(z.namelist()) == len(set(z.namelist())) == 2
+
+
+def test_a_folder_osu_would_rename_gets_its_song_and_background_along(tmp_path):
+    original = _map(tmp_path, "1 Artist - Song feat. Someone")
+    text = original.read_text(encoding="utf-8")
+    audio = next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("AudioFilename"))
+    background = next(line.split('"')[1] for line in text.splitlines() if line.startswith("0,0,"))
+    for name in (audio, background):
+        (original.parent / name).write_bytes(b"x")
+    with zipfile.ZipFile(write_practice_diff(original, 60000, 65000, 1.0).path) as z:
+        assert {audio, background} < set(z.namelist()) and len(z.namelist()) == 3
+
+
+def test_long_names_stay_under_the_windows_path_limit(tmp_path):
+    folder = "1 " + "long " * 21 + "x"
+    with zipfile.ZipFile(write_practice_diff(_map(tmp_path, folder), 60000, 65000, 1.0).path) as z:
+        name = z.namelist()[0]
+    assert len(folder) + len(name) <= 230 and name.endswith("[Inner Oni (practice 100-105)].osu")
+
+
+def test_only_a_running_osu_is_asked_to_import(monkeypatch, tmp_path):
+    started = []
+    launcher = tmp_path / "osu-wine"
+    launcher.touch(mode=0o755)
+    monkeypatch.setattr(practice.shutil, "which", lambda name: str(launcher))
+    monkeypatch.setattr(practice.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    assert not import_into_osu(tmp_path / "a.osz") and not started
+    monkeypatch.setattr(practice, "_osu_running", lambda: True)
+    monkeypatch.setattr(practice.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert import_into_osu(tmp_path / "Double  Space.osz")
+    (cmd, flag, link), = started   # through a link: osu-wine would lose the double space
+    assert (cmd, flag) == (str(launcher), "--osuhandler") and " " not in Path(link).name
+    assert Path(link).resolve() == (tmp_path / "Double  Space.osz").resolve()
 
 
 @pytest.mark.parametrize("name, ok", [

@@ -5,6 +5,7 @@ import pytest
 
 import config as cfg
 import osu_parser
+import practice
 import profile as store
 from osr_parser import parse_osr
 from osu_parser import parse_osu
@@ -20,6 +21,7 @@ def _isolated_user_data(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(store, "PLAYSTYLE_DIR", home / "playstyle")
     monkeypatch.setattr(cfg, "_CONFIG_PATH", home / "config.txt")
     monkeypatch.setattr(osu_parser, "_CACHE_PATH", home / "beatmap_cache.json")
+    monkeypatch.setattr(practice, "_osu_running", lambda: False)   # nor sends maps to a running osu!
 
 
 @pytest.fixture(scope="session")

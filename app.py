@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,7 @@ from osr_parser import parse_osr
 from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
 from pattern_reader import read_patterns
 from pattern_stats import replay_patterns
-from practice import CONTEXT_S, can_practice, write_practice_diff
+from practice import CONTEXT_S, can_practice, import_into_osu, write_practice_diff
 from problems import replay_playstyle
 from profile import (PROFILE_DIR, ProfileManager, ReplaySummary, SummaryCache, buildable_md5s, load_playstyles,
                      playstyle_for, playstyle_items, save_playstyle_from)
@@ -971,12 +972,14 @@ class App:
         try:
             diff = write_practice_diff(loaded.osu_path, problem.start_ms, problem.end_ms,
                                        loaded.replay.mod_rate)
-        except OSError as e:
+            importing = import_into_osu(diff.path)
+        except (OSError, zipfile.BadZipFile) as e:
             self.dialogs.append(MessageDialog("Couldn't save the practice diff", [str(e)]))
             return
         lines = [f"[{diff.version}]  ·  {diff.notes} notes",
-                 (str(diff.path.parent), DIM_TEXT),
-                 "In osu!, press F5 in song select if it doesn't show yet. Search \"practice\" to list them all."]
+                 "osu! is adding it now and goes to the map." if importing else
+                 "osu! adds it the next time you open song select.",
+                 ("Search \"practice\" in song select to list all of them.", DIM_TEXT)]
         if loaded.replay.mod_rate != 1.0:
             speed = "DT" if loaded.replay.mod_rate > 1 else "HT"
             lines.append((f"Play it with {speed}: the part and its {CONTEXT_S:g} s of context are timed for that speed.", GOLD))

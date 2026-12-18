@@ -1,8 +1,13 @@
 """
 Practice difficulties (docs/practice-diffs.md): a problem part of a map, with
-context around it, saved as a new difficulty next to the original .osu.
+context around it, packed as an .osz that osu!stable imports into the map's folder.
 """
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,11 +16,13 @@ from osu_parser import _parse_section
 CONTEXT_S = 15.0          # seconds of context each side of the part, real time (§2)
 PRACTICE_TAG = "practice"
 _UNSAFE_CHARS = re.compile(r'[\\/:*?"<>|]')   # not allowed in Windows file names
+_MAX_PATH = 230           # folder + file name; Windows allows 259 with the "D:\\Songs\\" before it
+_BACKGROUND = re.compile(r'^0,0,"?([^",\r\n]+)', re.MULTILINE)
 
 
 @dataclass(frozen=True)
 class PracticeDiff:
-    path: Path
+    path: Path            # the .osz, in the Songs folder
     version: str
     notes: int            # hit objects kept
 
@@ -98,13 +105,62 @@ def cut_practice(text: str, lo: float, hi: float, version: str) -> tuple[str, in
 
 
 def write_practice_diff(osu_path: Path, start_ms: float, end_ms: float, rate: float) -> PracticeDiff:
-    """Save the practice diff of a problem part next to osu_path (§4); same part, same file."""
+    """Pack the practice diff of a problem part as an .osz in the Songs folder (§4)."""
     raw = osu_path.read_bytes().decode("utf-8", "surrogateescape")
     meta = _parse_section(raw, "Metadata")
     version = practice_version(meta.get("Version", ""), start_ms, end_ms)
     lo, hi = practice_window(start_ms, end_ms, rate)
     text, kept = cut_practice(raw, lo, hi, version)
-    name = f"{meta.get('Artist', '')} - {meta.get('Title', '')} ({meta.get('Creator', '')}) [{version}].osu"
-    path = osu_path.parent / _UNSAFE_CHARS.sub("", name)
-    path.write_bytes(text.encode("utf-8", "surrogateescape"))
-    return PracticeDiff(path, version, kept)
+
+    folder = osu_path.parent
+    song = _UNSAFE_CHARS.sub("", f"{meta.get('Artist', '')} - {meta.get('Title', '')} ({meta.get('Creator', '')})")
+    diff = _UNSAFE_CHARS.sub("", f" [{version}].osu")
+    files = {song[:max(0, _MAX_PATH - len(folder.name) - len(diff))] + diff: text.encode("utf-8", "surrogateescape")}
+    if "." in folder.name:   # osu! drops the dots, so this one gets a folder of its own
+        names = [_parse_section(raw, "General").get("AudioFilename", ""), *_BACKGROUND.findall(raw)]
+        files |= {n: (folder / n).read_bytes() for n in names if n and (folder / n).is_file()}
+    archive = folder.parent / f"{folder.name}.osz"
+    _add_to_archive(archive, files)
+    return PracticeDiff(archive, version, kept)
+
+
+def _add_to_archive(archive: Path, files: dict[str, bytes]):
+    """Add files to an .osz, keeping what's in it: diffs osu! hasn't imported yet. osu! never sees it half-written."""
+    part = archive.with_name(archive.name + ".part")
+    try:
+        if archive.exists():
+            shutil.copyfile(archive, part)
+        with zipfile.ZipFile(part, "a", zipfile.ZIP_DEFLATED) as z:
+            for name in files.keys() - set(z.namelist()):
+                z.writestr(name, files[name])
+        os.replace(part, archive)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _osu_running() -> bool:
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() == "osu!.exe":
+                return True
+        except OSError:   # the process ended meanwhile
+            continue
+    return False
+
+
+def import_into_osu(archive: Path) -> bool:
+    """
+    Have a running osu!stable (osu-winello) import the .osz now. False if it isn't
+    running: it then imports the .osz itself, the next time song select opens (§4).
+    """
+    launcher = shutil.which("osu-wine") or str(Path.home() / ".local/bin/osu-wine")
+    if not os.access(launcher, os.X_OK) or not _osu_running():
+        return False
+    # osu-wine splits its arguments at spaces and so loses double ones, but it resolves
+    # symlinks: one with a plain name gets any path through
+    link = Path(tempfile.gettempdir()) / "taiko-practice-diff.osz"
+    link.unlink(missing_ok=True)
+    link.symlink_to(archive)
+    subprocess.Popen([launcher, "--osuhandler", str(link)], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
