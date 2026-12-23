@@ -692,7 +692,8 @@ class ProfileViewer:
         if title:
             self._txt(surf, title.upper(), rect.x + self.vs(14), rect.y + self.vs(10), self.f_xs, DIM_TEXT)
         if note:
-            self._txt(surf, note, rect.right - self.vs(14), rect.y + self.vs(10), self.f_xs, DIM_TEXT,
+            taken = self.f_xs.size(title.upper())[0] + self.vs(16) if title else 0
+            self._txt(surf, self._fit(note, rect.w - self.vs(28) - taken, self.f_xs), rect.right - self.vs(14), rect.y + self.vs(10), self.f_xs, DIM_TEXT,
                       anchor="topright")
         return rect.y + self.vs(32 if title or note else 12)
 
@@ -731,7 +732,7 @@ class ProfileViewer:
         bottom = y + avail_h - self.vs(12)
 
         # ── Stat cards ───────────────────────────────────────────────
-        card_h = self.vs(96)
+        card_h = max(self.vs(96), self.vs(42) + self.f_lg.get_height() + 2 * self.f_xs.get_height())    # small windows: text stops shrinking
         cw = (avail_w - 3 * gap) // 4
         span, acc_now, acc_all, ur_now, ur_all = self._summary
 
@@ -922,6 +923,7 @@ class ProfileViewer:
         y = self._card(surf, rect, "Recent replays", "click to open")
         row_h = self.vs(26)
         x0, x1 = rect.x + self.vs(14), rect.right - self.vs(14)
+        mods_x = x0 + max(self.vs(84), self.f_xs.size("2000-00-00")[0] + self.vs(8))
         off = self._stored.off_style if self._stored is not None else frozenset()
         for rec in self._replays:
             if y + row_h > rect.bottom - self.vs(8):
@@ -935,9 +937,9 @@ class ProfileViewer:
             cy = y + row_h // 2
             acc = rec.get("accuracy") or 0.0
             self._txt(surf, rec.get("date", ""), x0, cy, self.f_xs, DIM_TEXT, anchor="midleft")
-            self._txt(surf, short_mods(rec.get("mods", "")), x0 + self.vs(84), cy, self.f_xs, H100_COL,
+            self._txt(surf, short_mods(rec.get("mods", "")), mods_x, cy, self.f_xs, H100_COL,
                       anchor="midleft")
-            title_x = x0 + self.vs(84) + self.f_xs.size("HDHRNCFL")[0] + self.vs(8)
+            title_x = mods_x + self.f_xs.size("HDHRNCFL")[0] + self.vs(8)
             right_w = self.vs(150)
             self._txt(surf, self._fit(rec.get("beatmap_title", "?"), x1 - right_w - title_x, self.f_sm),
                       title_x, cy, self.f_sm, TEXT_COL if has_file else DIM_TEXT, anchor="midleft")
@@ -1151,7 +1153,8 @@ class ProfileViewer:
             ("alt ceiling", "Alt ceiling", "the speed where you stop alternating",
              lambda p: p.alt_ceiling_ms, 40, 320, "~{}ms"),
         ]
-        row_h = self.vs(40)
+        what_y = max(self.vs(19), self.f_sm.get_height())
+        row_h = max(self.vs(40), what_y + self.f_xs.get_height() + self.vs(4))
         metrics = pygame.Rect(x, y, avail_w, self.vs(40) + row_h * len(rows) + self.vs(22))
         cy = self._card(surf, metrics, "Compared with other players",
                         "gold dot = you  ·  band = other players' range  ·  tick = their median  ·  "
@@ -1165,7 +1168,7 @@ class ProfileViewer:
             others = [v for p in peers if (v := get(p)) is not None]
             is_flag = key in flagged
             self._txt(surf, name, x0, cy, self.f_sm, TEXT_COL)
-            self._txt(surf, what, x0, cy + self.vs(19), self.f_xs, DIM_TEXT)
+            self._txt(surf, what, x0, cy + what_y, self.f_xs, DIM_TEXT)
             self._txt(surf, "n/a" if mine is None else fmt.format(mine),
                       bar_x - self.vs(12), cy + self.vs(6), self.f_md,
                       MISS_COL if is_flag else GOLD, anchor="topright")
@@ -1352,16 +1355,18 @@ class ProfileViewer:
 
     def _columns(self, x, w) -> dict[str, int]:
         """x positions of the list's columns; the right ones are right edges."""
+        def room(v, font, text):         # in small windows the text stops shrinking
+            return max(self.vs(v), font.size(text)[0] + self.vs(14))
         ur = x + w - self.vs(16)
-        acc = ur - self.vs(70)
-        hits = acc - self.vs(100)
-        style = hits - self.vs(150)
+        acc = ur - room(70, self.f_sm, "000.0")
+        hits = acc - room(100, self.f_md, "100.00%")
+        style = hits - room(150, self.f_sm, "0000  /  000  /  000")
         return {"date": x, "mods": x + self.vs(96), "map": x + self.vs(168),
                 "map_end": style - self.vs(130), "style": style, "hits": hits, "acc": acc, "ur": ur}
 
     def _draw_rows(self, surf, rows, scroll, hovered, x, y0, col_w, col_h) -> int:
         """Column headings (click to sort), rows (map headers and replays) and a scrollbar; returns the clamped scroll."""
-        row_h = self.vs(48)
+        row_h = max(self.vs(48), self.vs(14) + self.f_sm.get_height() + self.f_xs.get_height())
         self._row_h = row_h
         c = self._columns(x, col_w)
         sort = SORTS[self._sort]

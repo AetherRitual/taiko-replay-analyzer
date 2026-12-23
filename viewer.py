@@ -1968,6 +1968,8 @@ class Viewer:
         # Keyboard hint (right-aligned within the left column): the essentials; F1 lists them all
         p_hint = "   [P] profile" if self.profile else ""
         hints = f"[Space] play   [←/→] seek   [L] loop   [I] issues   [D] deep{p_hint}   [F1] all keys"
+        if sx + self.vs(18) + self.f_sm.size(hints)[0] > self.vx(COL_SPLIT) - self.vs(14):
+            hints = "[F1] all keys"
         self._txt(surf, hints,
                   self.vx(COL_SPLIT) - self.vs(14), row1,
                   self.f_sm, DIM_TEXT, anchor="topright")
