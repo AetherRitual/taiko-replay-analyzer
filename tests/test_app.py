@@ -21,6 +21,8 @@ import osu_parser
 from osr_parser import parse_osr
 from explain import explain
 import profile as store
+from mapping import Library
+from nightmare import SPEED_STEP, top_rate
 from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, NightmareDialog, PlayersDialog, ProgressDialog
 from compare_view import CompareScreen
 from nightmare import KINDS
@@ -148,7 +150,8 @@ def _written(app, dialog, timeout=60.0):
     assert dialog.job.finished
 
 
-def test_a_nightmare_map_from_the_profile_screen(app, fixture_replay, fixture_beatmap):
+def test_a_nightmare_map_from_the_profile_screen(app, fixture_replay, fixture_beatmap, monkeypatch):
+    monkeypatch.setattr("nightmare.COPY", 0)            # its Songs folder has only this song to learn from
     folder = _profile_with_patterns(app, fixture_replay, fixture_beatmap)
     _click(app, app.screen._nightmare_rect.move(0, app.bar_h))
     _settle(app)
@@ -160,7 +163,7 @@ def test_a_nightmare_map_from_the_profile_screen(app, fixture_replay, fixture_be
     d = app.dialogs[-1]
     assert isinstance(d, NightmareDialog) and d.song.folder == folder
     _written(app, d)
-    assert d.job.error is None and set(d.maps) == {(k, 0, i) for k in KINDS if k != "speed" for i in range(3)}
+    assert d.job.error is None and set(d.maps) == {(k, 1.0, i) for k in KINDS if k != "speed" for i in range(3)}
     _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "gaps")))
     _key(app, pygame.K_RIGHT)
     app.frame(0.01)
@@ -171,8 +174,8 @@ def test_a_nightmare_map_from_the_profile_screen(app, fixture_replay, fixture_be
     chosen = d.chosen
     _click(app, _button(d, "Make it").rect)
     app.frame(0.01)
-    assert app.dialogs[-1] is d and ("gaps", 0, 2) not in d.maps          # still open, for the next one
-    other = d.maps["tech", 0, 2]
+    assert app.dialogs[-1] is d and ("gaps", 1.0, 2) not in d.maps          # still open, for the next one
+    other = d.maps["tech", 1.0, 2]
     _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "tech")))
     _click(app, _button(d, "Make it").rect)
     end = time.time() + 60
@@ -204,11 +207,58 @@ def test_the_dialog_speeds_songs_up(app, fixture_replay, fixture_beatmap, monkey
     assert saved == [d.chosen] and "already has" in d.status
     _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "gaps")))
     app.frame(0.01)
-    _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("tempo", 2)))
+    _written(app, d)
+    slow = d.chosen
+    mouse = lambda what, x, **kw: app.handle_event(pygame.event.Event(what, pos=(x, d.track.centery), **kw))
+    mouse(pygame.MOUSEBUTTONDOWN, d.track.centerx, button=1)
+    halfway = d.shown
+    mouse(pygame.MOUSEMOTION, d.track.right + 500, rel=(0, 0), buttons=(1, 0, 0))      # past the end: stays on it
+    app.frame(0.01)
+    assert 1 < halfway < d.shown and d.tempo == 1 and d.chosen is None                 # nothing is written while it's held
+    mouse(pygame.MOUSEBUTTONUP, d.track.right + 500, button=1)
+    fast = d.tempo
+    assert fast == d.shown == pytest.approx(top_rate(15000 / d.bpm, d.weak)) and round(fast / SPEED_STEP, 6) % 1 == 0
     app.frame(0.01)
     _written(app, d)
-    assert {(k, 2, i) for k in ("stamina", "tech", "gaps", "everything") for i in range(3)} < set(d.maps)
-    assert d.chosen.backbone.rate > 1 and " BPM)" in d.chosen.name
+    assert {(k, fast, i) for k in ("stamina", "tech", "gaps", "everything") for i in range(3)} < set(d.maps)
+    assert d.chosen.backbone.rate == fast and " BPM)" in d.chosen.name
+    mouse(pygame.MOUSEBUTTONDOWN, d.track.x, button=1)
+    mouse(pygame.MOUSEBUTTONUP, d.track.x, button=1)
+    assert d.tempo == 1 and d.chosen is slow                                           # what's written already is kept
+
+
+def test_moving_the_slider_stops_what_was_being_written(app, fixture_replay, fixture_beatmap):
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    app.nightmare_dialog()
+    _settle(app)
+    _key(app, pygame.K_RETURN)
+    d = app.dialogs[-1]
+    d.kind, d.tempo = "tech", 1.3
+    app.frame(0.01)
+    _written(app, d)
+    d.tempo, d.writing = 1.2, 1.3                       # as when it's moved in the middle of one
+    with pytest.raises(app_shell.SpeedChanged):
+        d._check()
+    app.frame(0.01)
+    _written(app, d)
+    assert d.job.error is None and {tempo for _, tempo, _ in d.maps} == {1.2, 1.3} and d.chosen.backbone.rate == 1.2
+
+
+def test_a_copy_of_the_song_isnt_made(app, fixture_replay, fixture_beatmap, monkeypatch):
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    monkeypatch.setattr(app, "make_nightmare", lambda m, tell: pytest.fail("made"))
+    monkeypatch.setattr("app.build_library", lambda *a: Library({}))                   # a Songs folder without hard maps
+    app.nightmare_dialog()
+    _settle(app)
+    _key(app, pygame.K_RETURN)
+    d = app.dialogs[-1]
+    d.kind = "stamina"
+    app.frame(0.01)
+    _written(app, d)
+    assert d.chosen.is_copy and "over again" in d._about()[1][0]
+    app.frame(0.01)
+    _key(app, pygame.K_RETURN)
+    assert d.status.startswith("Not made")
 
 
 def test_closing_the_dialog_stops_the_writing(app, fixture_replay, fixture_beatmap):

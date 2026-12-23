@@ -58,6 +58,8 @@ A rise of 1.5 gives 9.6 at 300 BPM, over what they play. The same chart sped up 
 
 **Slow songs** get lower levels: below 230 BPM they come down evenly, by `FALL` at 130 (`FALL_BPM`): 1.2, 0.9 and 0.6 stars. With one target, slow maps had only 1/8 left to find stars with, and the author found them spammed with it. The hardest level comes down least, because they want it to stay complex. This adds to the rise above, so between 180 and 230 BPM both count.
 
+**Lower levels** (2026-12-23): both are made for 6–8 stars. A level under 6 (`FULL_CHANGE`) changes by that much less, in proportion; before, someone who plays 1 star was asked for 0 on a slow song.
+
 **Song speed:** every other kind can also be written for the song sped up (§14). The level follows the speed it then has.
 
 Maps are written for NoMod.
@@ -159,7 +161,7 @@ score = 0.8 ln(songs) + what the kind wants − changes × (1 + calm) × (1.2 �
 - `changes`: −ln(odds) of each added or lost note from §5 (`ADD_*`, `DROP_*`). `calm` is 0 in the busiest parts and 1 where the song is quiet, so the map is busy where the song is.
 - **What the kind wants:** stamina, notes linked into streams; gaps, a gap after a short pattern, at most 5 notes. Gaps don't let a stream run over the downbeat, stamina does.
 - **Finer notes** (between the 1/4s, and not in the backbone) are off the music in most songs, so they cost by kind, and the cost doesn't go away at the harder levels. Without it, 90% maps of 1/4 songs came out 40–55% 1/6 and 1/8, and gap maps had the author's `K·K` 8 times per 1,000 notes instead of 50–60.
-- **Only speeds they've played:** a pattern of `n` notes is allowed when its gap is no faster than their **fastest** at that position in a stream. Going down from 110 ms in 5 ms bins, that's the last one with `FASTEST_MIN_NOTES` notes and at most `FASTEST_MAX_RATE` non-300s.
+- **Only speeds they've played:** a pattern of `n` notes is allowed when its gap is no faster than their **fastest** at that position in a stream. Going faster in 5 ms bins from the one they play most (under 110 ms), that's the last one with `FASTEST_MIN_NOTES` notes and at most `FASTEST_MAX_RATE` non-300s. For long streams (8 notes in and later) it also needs `LONG_SHARE` of those notes. A shorter run is never slower than their long streams. See §17.
 - **The song repeats, so the map does:** where the backbone has the rhythm of 4, 2, 8 or 1 measures before, the new rhythm from there is used again (80%).
 
 **The colours** are then drawn from those mappers give that rhythm:
@@ -267,7 +269,9 @@ As a practice diff (`practice-diffs.md` §3–4): the backbone's file with new h
 
 Per level the star rating, with the one wanted beside it when it's more than `OFF` away. For the chosen one: notes, backbone, longest stream, the speeds in its streams, and the three weak spots it adds most of, with how many the backbone has.
 
-For Speed: the difficulties with streams to choose from (at most 4), the three speeds, and the fastest long streams they've really played. For the others: the song's speed, normal or one of the three.
+For Speed: the difficulties with streams to choose from (at most 4), the three speeds, and the fastest long streams they've really played. For the others: a slider for the song's speed (§14). With no long streams played enough to tell a limit, the three speeds are called "a bit faster", "faster" and "faster still".
+
+**Copies:** a map with under `COPY` of its notes changed is only its backbone again. The dialog says so, with the reason (the song has no easier difficulty, the level is the backbone's own, or the Songs folder has too few hard maps to learn from), and doesn't save it.
 
 All kinds and levels at the chosen song speed are written in the background, and the dialog stays open after "Make it", so several can be made in a row. A choice that's been made is written again as another version (§9), after all the others. So is one whose map had the same name. The song list and the levels are kept until there are new maps or plays.
 
@@ -279,6 +283,10 @@ osu! deletes an `.osz` once it has imported it, so the next one for the same son
 |---|---|---|
 | `RATE_MIN_NOTES` | 2000 | notes behind a speed's rate |
 | `FASTEST_MIN_NOTES` / `FASTEST_MAX_RATE` | 200 / ⅓ | per 5 ms bin |
+| `LONG_SHARE` | 0.75% | of the notes 8 or more into a stream |
+| `FULL_CHANGE` | 6 stars | below it, levels rise and fall less with the song's speed (§2) |
+| `TOP_SPEED` / `SPEED_STEP` | 1.5x / 0.05 | the song speed slider (§14) |
+| `COPY` | 5% | of the notes changed: with less, a map is a copy (§11) |
 | `MIN_SPAN` | 0.8 | of the longest difficulty |
 | `MIN_SONGS` | 2 | for measures of only 1/4 and slower |
 | `MAX_COLOURINGS` | 120 | per rhythm. 400 took half as long again and wasn't better |
@@ -319,11 +327,11 @@ So 320 is where it starts to get worse, 360 is near the fastest rate edits they 
 - **The map's speed** is the gap in its streams that the fastest fifth (`TEST_FASTEST`) of them has, so a map of 1/6 streams is sped up less than its BPM says.
 - A song that's nearly there already is still sped up: each test is at least 5% (`FASTER`) faster than the one before, the first than the song.
 - **Which difficulty:** any with at least `TEST_STREAMS` (10%) of its notes in streams. It starts on the hardest whose slowest test isn't over the player's highest level at that speed (§2); the player can pick another.
-- **With the other kinds** the same three speeds are for 1/4s at the song's BPM, and the map is written for the faster song as for any other. On 12 songs tech and gaps mostly get the stars wanted; stamina at 360–400 BPM is over them when the song has only a hard difficulty.
+- **With the other kinds** the speed is a slider (author, 2026-12-23; it was the same three speeds): from the song's own to where its 1/4s are at the player's limit, or 1.5x (`TOP_SPEED`) if that's more, in steps of 0.05x. Marks show where 80, 90 and 100% of the limit are. Nothing is written while it's held; letting go stops what was being written for the old speed, and what's finished is kept. The map is written for the faster song as for any other. On 12 songs tech and gaps mostly get the stars wanted; stamina at 360–400 BPM is over them when the song has only a hard difficulty.
 
 **The file** (`speedup.py`): all times divided by the rate, in whole ms. OD, HP and scroll speed settings stay, so notes scroll faster with the BPM, as with DT: a 1.4 map ends up at 560 (BPM × multiplier) at 400 BPM, and the author's plays at 380–460 BPM have a median of 546. Videos and storyboards in the file go, as they'd be out of time.
 
-**The song** goes in the `.osz` as `<name> 1.45x.mp3`, with its pitch kept (as three quarters of the author's osu!trainer songs have it). ffmpeg makes it, with its `rubberband` filter: without ffmpeg there are no sped-up maps, and everything else works. Against plain resampling (8 songs, 1.05–2.2×), where the beats end up:
+**The song** goes in the `.osz` as `<name> 1.45x.mp3`, with its pitch kept (as three quarters of the author's osu!trainer songs have it). ffmpeg makes it, with its `rubberband` filter: without ffmpeg there are no sped-up maps, and everything else works (on Windows the app offers to download it, docs/app.md §7). Against plain resampling (8 songs, 1.05–2.2×), where the beats end up:
 
 | filter | late by |
 |---|---|
@@ -420,3 +428,24 @@ Author's request (2026-12-21): "figure out how sv works & make that a thing too"
 - The star rating's reading skill sees scroll speed, so §9's search is done with it.
 
 **Checked** (2026-12-21, the same 36 songs, three levels): no speed change inside a pattern in tech and odd snaps (210 maps). A median of 5–6 changes a minute (p10 2, p90 9), 4–5 speeds, the fastest ×1.21 the slowest; 57% of the notes at the most common speed. Tech still hits the level as before (91 of 105 within 0.2 stars). Stamina, gaps and everything keep their backbone's in most songs; where it has scroll tricks, those are left alone as before (§10), with a few changes inside patterns.
+
+## §17 Other players
+
+Checked on 2026-12-23, because everything until then was tried with the author's data only: 13 other players (85–104 replays each, 7–10.7 stars), beginners made of the author's plays from 2019 (5–60 replays, 1–6 stars), and Songs folders of 0, 20, 40 (easy only) and 100 songs. 5 songs of 140–256 BPM, all kinds.
+
+**The fastest they play** (§6) went wrong for all but the author. It went down from 110 ms and stopped at the first bin with too few notes. The author's 6.9M notes leave no such bin, but 90 replays only have the speeds of their songs. What it said, against the fastest they really keep up (8 even gaps in a row; 200 notes, at most a third not 300s):
+
+| | keeps up | said before | now |
+|---|---|---|---|
+| Eriha | 45 ms | 85 | 35 |
+| GamersDecision | 50 | 100 | 35 |
+| BCM | 50 | 105 (and 105 for a double) | 50 |
+| 351 | 40 | 75 | 35 |
+| a 10.7-star player | 30 | 20 | 25 |
+| the author | 45 (last 400 plays) | 35 | 35 |
+
+It's still faster than what they keep up, by 0–15 ms, and by 10 for the author, whose tests (§14) were set with it. Tech for the first four of the players tried was 0.1–3.2 stars too easy (medians; one map came out as the unchanged original); now it's within 0.1. The author's maps are the same as before (30 compared).
+
+- **Stamina and gaps** stay 1–5 stars under the level for players of 8 stars and more: they're 1/4 at the song's tempo (§9). The slider is the way out.
+- **Beginners:** most songs have no difficulty as easy as their level, and then there's nothing to write.
+- **Small Songs folders:** 100 songs are enough for maps like those from all of the author's. With 20, faster songs get copies; with none or only easy ones, everything is a copy.

@@ -13,7 +13,7 @@ from mapping import Library, build_library, measures
 from nightmare import KINDS, OFF, Mapper, Weakness, backbones, chart_notes, list_songs, main_bpm, osu_text, save_map, song_levels, speed_tests, star_levels, usual_stars
 from osu_parser import NOTE_DON, NOTE_KAT, NOTE_ROLL, parse_osu
 from pattern_reader import read_patterns
-from pattern_stats import Breakdown, Cell, PatternStats, note_keys
+from pattern_stats import POSITION_CAP, Breakdown, Cell, PatternStats, note_keys
 from practice import TOOL_TAG, is_made_here, is_rate_edit
 from stars import star_rating
 
@@ -98,6 +98,32 @@ def test_fastest_is_where_they_stop_playing_or_stop_hitting():
     weak = Weakness(SimpleNamespace(non300_curve={}), PatternStats({}, {}, speeds))
     assert weak.fastest(3) == 50                        # the third note is position 2; at 45 half weren't 300s
     assert weak.fastest(5) == nightmare.NEVER_STREAM_GAP_MS      # no data: nothing fast is asked
+    assert not weak.plays_streams
+
+
+def test_fastest_isnt_stopped_by_speeds_none_of_their_songs_has():
+    long, short = (Breakdown.POSITION, f"{POSITION_CAP}+"), (Breakdown.POSITION, "2")
+    weak = Weakness(SimpleNamespace(non300_curve={}), PatternStats({}, {}, {
+        long: {85: (400, 10), 55: (20_000, 400), 50: (9000, 300), 45: (900, 80), 40: (150, 20), 25: (190, 10)},
+        short: {100: (300, 5), 75: (500, 5), 60: (40, 1)}}))
+    assert weak.fastest(20) == 45 and weak.plays_streams         # from what they play most; 80–60 were only never in a song
+    assert weak.fastest(3) == 45                                 # a long stream has short runs in it
+
+
+def test_a_few_bursts_arent_a_speed_they_play_long_streams_at():
+    speeds = {(Breakdown.POSITION, f"{POSITION_CAP}+"): {50: (50_000, 900), 45: (4000, 200), 40: (390, 50)}}
+    assert Weakness(SimpleNamespace(non300_curve={}), PatternStats({}, {}, speeds)).fastest(20) == 45
+
+
+def test_a_beginners_levels_stay_above_zero():
+    assert nightmare.song_levels([1.1, 1.3, 2.4], 130) == [0.9, 1.1, 2.2]
+    assert nightmare.song_levels([6.7, 7.4, 8.1], 130) == [5.5, 6.5, 7.5]      # as it was
+
+
+def test_the_slider_goes_to_their_limit():
+    weak = _weakness()
+    assert nightmare.top_rate(weak.limit * 2.13, weak) == pytest.approx(2.1)
+    assert nightmare.top_rate(weak.limit * 0.8, weak) == nightmare.TOP_SPEED   # a song that's faster than that already
 
 
 # ---------------------------------------------------------------------------

@@ -48,13 +48,18 @@ BIN_MS = 5
 # Writing (§6, §9)
 FASTEST_MIN_NOTES = 200
 FASTEST_MAX_RATE = 1 / 3
+LONG_SHARE = 0.0075       # and this share of the notes in long streams: a few bursts in 100 replays aren't a speed they play
 SEARCH_STEPS = 5
 MAX_FORCE = 4.0
 FIRST_FORCE, STARS_PER_FORCE = 1.3, 1.1      # where the search starts, and how far it steps (§9)
 RISE, RISE_BPM = 1.0, (180.0, 300.0)         # stars the levels go up between these song speeds (§2)
 FALL, FALL_BPM = (1.2, 0.9, 0.6), (130.0, 230.0)       # and down, by level: the hardest least
+FULL_CHANGE = 6.0         # stars: below it both get smaller with the level, so a beginner isn't asked for 0 stars
 # How fast to test their speed (§14): shares of the fastest they've really played long streams at
 TESTS = (("Fast for you", 0.8), ("Near your limit", 0.9), ("Your limit", 1.0))
+NO_LIMIT = (("A bit faster", 0.8), ("Faster", 0.9), ("Faster still", 1.0))        # the same for someone who hasn't played long streams
+TOP_SPEED, SPEED_STEP = 1.5, 0.05          # the other kinds' song speed goes to their limit, or this if that's more (§14)
+COPY = 0.05               # with less of its notes changed, a map is only a copy of its backbone (§11)
 FASTER = 1.05             # at least this much faster than the song, and than the test before
 TEST_STREAMS, TEST_FASTEST = 0.1, 0.2      # share of the notes in streams; a map's speed is that of its fastest fifth of those
 SCROLL, SCROLL_BPM = (1.15, 1.05), (160.0, 260.0)       # tech's scroll speed, on a slider multiplier of 1.4, between these speeds (§10)
@@ -192,25 +197,31 @@ class Weakness:
         return 1.0 - (sum(p) / len(p) if p else 0.0) * (self.miss_share + (1 - self.miss_share) / 2)
 
     def fastest(self, n: int) -> float:
-        """The smallest real gap they've really played a run of n notes at (§6)."""
+        """The smallest real gap they've really played a run of n notes at (§6); a long stream's counts for shorter runs too."""
         pos = min(max(n - 1, 1), POSITION_CAP)
         if pos not in self._fastest:
             speeds = self.stats.speeds.get((Breakdown.POSITION, f"{pos}+" if pos == POSITION_CAP else str(pos)), {})
+            played = {b: v for b, v in speeds.items() if 0 < b < NEVER_STREAM_GAP_MS}
+            least = max(FASTEST_MIN_NOTES, LONG_SHARE * sum(n for n, _ in played.values()) if pos == POSITION_CAP else 0)
             best = NEVER_STREAM_GAP_MS
-            for b in range(int(NEVER_STREAM_GAP_MS) - BIN_MS, 0, -BIN_MS):
-                notes, bad = speeds.get(b, (0, 0))
-                if notes < FASTEST_MIN_NOTES or bad > FASTEST_MAX_RATE * notes:
-                    if best < NEVER_STREAM_GAP_MS:
-                        break
-                    continue      # they never play streams this slow: look further down
+            # From the speed they play most: with few replays there are holes between the speeds of their songs
+            for b in range(max(played, key=lambda b: played[b][0], default=0), 0, -BIN_MS):
+                notes, bad = played.get(b, (0, 0))
+                if notes < least or bad > FASTEST_MAX_RATE * notes:
+                    break
                 best = b
-            self._fastest[pos] = float(best)
+            self._fastest[pos] = min(float(best), self.fastest(POSITION_CAP + 1)) if pos < POSITION_CAP else float(best)
         return self._fastest[pos]
 
     @property
     def limit(self) -> float:
         """The smallest real gap they've really played long streams at, in the middle of its bin."""
         return self.fastest(POSITION_CAP + 1) + BIN_MS / 2
+
+    @property
+    def plays_streams(self) -> bool:
+        """Whether they've played enough long streams to tell their limit."""
+        return self.fastest(POSITION_CAP + 1) < NEVER_STREAM_GAP_MS
 
     @cached_property
     def weak_keys(self) -> set[tuple[Breakdown, str]]:
@@ -449,6 +460,12 @@ class NightmareMap:
         return chart_notes(self.beatmap)
 
     @cached_property
+    def is_copy(self) -> bool:
+        """Whether hardly anything in it differs from its backbone."""
+        now, was = ({(o.time, o.kind) for o in bm.hit_objects} for bm in (self.beatmap, self.backbone.beatmap))
+        return len(now ^ was) < COPY * len(now | was)
+
+    @cached_property
     def longest_stream(self) -> int:
         return max(Counter(n.stream_id for n in self.notes if n.in_stream).values(), default=0)
 
@@ -577,6 +594,11 @@ def test_rates(gap_ms: float, weak: Weakness) -> list[float]:
     return rates[1:]
 
 
+def top_rate(gap_ms: float, weak: Weakness) -> float:
+    """How far a song with 1/4s of this length can be sped up for the other kinds."""
+    return max(TOP_SPEED, math.floor(gap_ms / weak.limit / SPEED_STEP) * SPEED_STEP)
+
+
 def speed_tests(options: Sequence[Backbone], weak: Weakness, stars: Sequence[float]) -> tuple[list[list[NightmareMap]], int]:
     """
     The difficulties with streams, the hardest first, each at the speed of every test; and which to start with: the
@@ -594,7 +616,7 @@ def speed_tests(options: Sequence[Backbone], weak: Weakness, stars: Sequence[flo
 def song_levels(stars: Sequence[float], bpm: float) -> list[float]:
     """The star levels for a song of this speed: higher for a fast one, lower for a slow one."""
     share = lambda low, high: max(0.0, min(1.0, (bpm - low) / (high - low)))
-    return [round(s + RISE * share(*RISE_BPM) - fall * (1 - share(*FALL_BPM)), 1) for s, fall in zip(stars, FALL)]
+    return [round(s + min(1.0, s / FULL_CHANGE) * (RISE * share(*RISE_BPM) - fall * (1 - share(*FALL_BPM))), 1) for s, fall in zip(stars, FALL)]
 
 
 def backbones(folder: Path) -> list[Backbone]:

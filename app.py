@@ -34,8 +34,8 @@ from compare_view import CompareScreen
 from explain import OTHER_PLAYS, DeepAnalysis, explain
 from mass_add import BeatmapIndex, read_replays
 from mapping import Library, build_library
-from nightmare import (KINDS, LEVELS, OFF, TESTS, Mapper, NightmareMap, Song, Weakness, backbones, list_songs, main_bpm, save_map, song_levels,
-                       speed_tests, star_levels, test_rates, usual_stars)
+from nightmare import (KINDS, LEVELS, NO_LIMIT, OFF, SPEED_STEP, TESTS, Mapper, NightmareMap, Song, Weakness, backbones, list_songs, main_bpm, save_map, song_levels,
+                       speed_tests, star_levels, top_rate, usual_stars)
 from osr_header import read_osr_header
 from osr_parser import parse_osr
 from osu_install import find_lazer, find_stable, recognise, signed_in
@@ -668,6 +668,10 @@ class ProgressDialog(Dialog):
             surf.set_clip(clip)
 
 
+class SpeedChanged(Exception):
+    """Another song speed was chosen: what's being written isn't wanted any more."""
+
+
 class NightmareDialog(Dialog):
     """
     The kind and stars of a song's nightmare map (docs/nightmare-maps.md §11), with what each would be like.
@@ -684,14 +688,18 @@ class NightmareDialog(Dialog):
                                            Button("Make it", self._make, primary=True)])
         self.song, self.weak, self.library, self.usual, self.on_make = song, weak, library, stars, on_make
         self.bpm = 0.0                                      # the song's, once it's read
-        self.mappers: list[Mapper] = []                     # for each of the speeds it can have
+        self.mappers: dict[float, Mapper] = {}              # by song speed, once each is needed; 1.0 when the song is read
         self.tests: list[list[NightmareMap]] = []           # of each difficulty to test their speed on
-        self.tempo = self.diff = 0                          # the one chosen of each
+        self.diff = 0                                       # the one chosen of those
+        self.tempo = 1.0                                    # the song speed of the other kinds
+        self.dragged: float | None = None                   # ... while its slider is held: nothing is written for it yet
+        self.writing = 1.0                                  # ... of the map being written
         self.kind, self.level = next(iter(KINDS)), 1
-        self.maps: dict[tuple[str, int, int], NightmareMap] = {}       # by kind, speed and level, as they get written
-        self.made: set[tuple[str, int, int]] = set()        # those saved already: another version is written, last
+        self.maps: dict[tuple[str, float, int], NightmareMap] = {}     # by kind, speed and level, as they get written
+        self.made: set[tuple[str, float, int]] = set()      # those saved already: another version is written, last
         self.status = ""                                    # what became of the last one saved
-        self.rects: list = []                               # (rect, "kind" | "level", value)
+        self.rects: list = []                               # (rect, "kind" | "level" | "diff", value)
+        self.track = pygame.Rect(0, 0, 0, 0)                # of the slider
         self.job = Job("Writing", self._write).start()
 
     def _write(self, job: Job):
@@ -704,37 +712,46 @@ class NightmareDialog(Dialog):
             tests, start = speed_tests(options, self.weak, self.usual)
             first = max(0, min(start - 1, len(tests) - self.DIFFS))
             self.tests, self.diff = tests[first:first + self.DIFFS], start - first
-            normal = Mapper(options, self.weak, self.library(), self._check)
-            self.mappers = [normal, *(normal.at(rate) for rate in test_rates(15000 / self.bpm, self.weak))] if self.bpm else [normal]
+            self.mappers = {1.0: Mapper(options, self.weak, self.library(), self._check)}
         while todo := self._missing():
-            self._check()
             key = min(todo, key=lambda x: (x in self.made, x != (self.kind, self.tempo, self.level), x[0] != self.kind))
             kind, tempo, level = key
-            m = self.maps[key] = self.mappers[tempo].make(kind, self._stars(tempo)[level])
+            self.writing = tempo
+            try:
+                self._check()
+                if tempo not in self.mappers:
+                    self.mappers[tempo] = self.mappers[1.0].at(tempo)
+                m = self.maps[key] = self.mappers[tempo].make(kind, self._stars(tempo)[level])
+            except SpeedChanged:
+                continue
             if m.name in self.mappers[tempo].taken:         # one of that name was saved just now
                 self.maps.pop(key, None)
 
     def _check(self):
-        """Stops the writing when the dialog has closed: what runs on would slow down the next one."""
+        """Stops the writing when the dialog has closed: what runs on would slow down the next one. Also when the song speed was changed."""
         if self.closed:
             raise Cancelled
+        if self.writing != self.tempo:
+            raise SpeedChanged
 
-    def _missing(self) -> list[tuple[str, int, int]]:
+    def _missing(self) -> list[tuple[str, float, int]]:
         """What's still to write at the song speed chosen; the speed tests don't need writing."""
         tempo = self.tempo
         return [(k, tempo, i) for k in KINDS if k != "speed" for i in range(len(LEVELS)) if (k, tempo, i) not in self.maps]
 
-    def _stars(self, tempo: int) -> list[float]:
+    def _stars(self, tempo: float) -> list[float]:
         """The stars wanted at each level with the song at that speed."""
-        return song_levels(self.usual, self._bpm(tempo)) if self.mappers else self.usual
+        return song_levels(self.usual, self.bpm * tempo) if self.mappers else self.usual
 
-    def _bpm(self, tempo: int) -> float:
-        return self.bpm * self.mappers[tempo].options[0].rate
+    @property
+    def shown(self) -> float:
+        """The song speed on the slider."""
+        return self.tempo if self.dragged is None else self.dragged
 
     def _map(self, level: int) -> NightmareMap | None:
         if self.kind == "speed":
             return self.tests[self.diff][level] if self.tests else None
-        return self.maps.get((self.kind, self.tempo, level))
+        return self.maps.get((self.kind, self.shown, level))
 
     @property
     def chosen(self) -> NightmareMap | None:
@@ -744,7 +761,10 @@ class NightmareDialog(Dialog):
         m = self.chosen
         if m is None:
             return
-        taken = self.mappers[0].taken                       # the same set for every speed
+        if self.kind != "speed" and m.is_copy:
+            self.status = "Not made: it would only be a copy."
+            return
+        taken = self.mappers[1.0].taken                     # the same set for every speed
         if m.name in taken:                                 # a speed test: there's only one of each
             self.status = f"The song already has [{m.name}]."
             return
@@ -765,8 +785,23 @@ class NightmareDialog(Dialog):
         else:
             button.action()
 
+    def _drag(self, x: int):
+        """Put the slider at x."""
+        top = top_rate(15000 / self.bpm, self.weak)
+        share = max(0.0, min(1.0, (x - self.track.x) / self.track.w))
+        self.dragged = round(1 + round(share * (top - 1) / SPEED_STEP) * SPEED_STEP, 2)
+
     def handle_body(self, app, event):
+        if self.dragged is not None:
+            if event.type == pygame.MOUSEMOTION:
+                self._drag(event.pos[0])
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.tempo, self.dragged = self.dragged, None
+            return True
         if event.type == pygame.MOUSEBUTTONDOWN:
+            if event.button == 1 and self.track.w and self.track.inflate(app.vs(16), app.vs(self.ROW - 4)).collidepoint(event.pos):
+                self._drag(event.pos[0])
+                return True
             for rect, name, value in self.rects:
                 if rect.collidepoint(event.pos):
                     setattr(self, name, value)
@@ -804,18 +839,22 @@ class NightmareDialog(Dialog):
         test = self.kind == "speed"
         app.text(surf, "Difficulty" if test else "Song speed", rect.x + app.vs(12), y + app.vs(self.ROW - 4) // 2, app.f_sm, DIM_TEXT, "midleft")
         x = rect.x + app.vs(12) + app.f_sm.size("Song speed")[0] + app.vs(16)
-        choices = ([t[0].backbone.beatmap.version for t in self.tests] if test else
-                   ["Normal", *(f"{self._bpm(i):.0f} BPM" for i in range(1, len(self.mappers)))])
-        w = (rect.right - x - gap * (self.DIFFS - 1)) // self.DIFFS
-        for i, name in enumerate(choices):
-            chip = pygame.Rect(x + i * (w + gap), y, w, app.vs(self.ROW - 4))
-            self._option(app, surf, chip, i == (self.diff if test else self.tempo))
-            app.text(surf, app.fit(name, w - app.vs(12), app.f_sm), chip.centerx, chip.centery, app.f_sm, TEXT_COL, "center")
-            self.rects.append((chip, "diff" if test else "tempo", i))
+        self.track = pygame.Rect(0, 0, 0, 0)
+        if test:
+            w = (rect.right - x - gap * (self.DIFFS - 1)) // self.DIFFS
+            for i, tests in enumerate(self.tests):
+                chip = pygame.Rect(x + i * (w + gap), y, w, app.vs(self.ROW - 4))
+                self._option(app, surf, chip, i == self.diff)
+                app.text(surf, app.fit(tests[0].backbone.beatmap.version, w - app.vs(12), app.f_sm), chip.centerx, chip.centery,
+                         app.f_sm, TEXT_COL, "center")
+                self.rects.append((chip, "diff", i))
+        elif self.bpm:
+            self._slider(app, surf, x, y + app.vs(self.ROW - 4) // 2, rect.right - x)
         y += app.vs(self.ROW + 8)
-        stars = self._stars(self.tempo)
+        stars = self._stars(self.shown)
         w = (rect.w - gap * (len(LEVELS) - 1)) // len(LEVELS)
-        for i, (name, _) in enumerate(TESTS if test else LEVELS):
+        tests = TESTS if self.weak.plays_streams else NO_LIMIT
+        for i, (name, _) in enumerate(tests if test else LEVELS):
             box = pygame.Rect(rect.x + i * (w + gap), y, w, app.vs(self.BOX))
             self._option(app, surf, box, i == self.level)
             app.text(surf, name, box.centerx, box.y + box.h * 0.3, app.f_sm, TEXT_COL, "center")
@@ -824,7 +863,7 @@ class NightmareDialog(Dialog):
             if test:
                 text = f"{m.backbone.rate:.2f}x  ·  {m.stars:.1f} stars" if m is not None else "…" if not self.mappers else "–"
             elif m is None:
-                text = "made, writing another…" if (self.kind, self.tempo, i) in self.made else f"{stars[i]:.1f} stars…"
+                text = "made, writing another…" if (self.kind, self.shown, i) in self.made else f"{stars[i]:.1f} stars…"
             else:
                 text = f"{m.stars:.1f} stars" + (f" ({stars[i]:.1f} wanted)" if off else "")
             app.text(surf, text, box.centerx, box.y + box.h * 0.7, app.f_sm, DIM_TEXT if m is None or off else GOLD, "center")
@@ -835,6 +874,24 @@ class NightmareDialog(Dialog):
             y += app.f_sm.get_linesize()
         if self.status:
             app.text(surf, app.fit(self.status, rect.w, app.f_sm), rect.x, rect.bottom, app.f_sm, GOLD, "bottomleft")
+
+    def _slider(self, app, surf, x: int, y: int, w: int):
+        """The song's speed, from its own to the player's limit, with a mark at each speed they'd be tested at."""
+        gap_ms = 15000 / self.bpm
+        top = top_rate(gap_ms, self.weak)
+        marks = [(name, share * gap_ms / self.weak.limit) for name, share in TESTS] if self.weak.plays_streams else []
+        zone = next((name.lower() for name, rate in reversed(marks) if self.shown >= rate - SPEED_STEP / 2), "")
+        text = f"{self.shown:.2f}x  ·  {self.bpm * self.shown:.0f} BPM" if self.shown != 1 else "Normal"
+        text_w = app.f_sm.size("0.00x  ·  000 BPM  ·  near your limit")[0] + app.vs(16)
+        self.track = pygame.Rect(x + app.vs(8), y - app.vs(3), w - text_w - app.vs(16), max(2, app.vs(6)))
+        at = lambda rate: self.track.x + round((rate - 1) / (top - 1) * self.track.w)
+        pygame.draw.rect(surf, LINE_COL, self.track, border_radius=app.vs(3))
+        pygame.draw.rect(surf, ACCENT, (self.track.x, self.track.y, at(self.shown) - self.track.x, self.track.h), border_radius=app.vs(3))
+        for _, rate in marks:
+            if 1 < rate <= top:
+                pygame.draw.line(surf, DIM_TEXT, (at(rate), y - app.vs(9)), (at(rate), y + app.vs(9)))
+        pygame.draw.circle(surf, TEXT_COL, (at(self.shown), y), app.vs(8))
+        app.text(surf, text + (f"  ·  {zone}" if zone else ""), x + w, y, app.f_sm, TEXT_COL, "midright")
 
     @staticmethod
     def _option(app, surf, rect, on: bool):
@@ -850,7 +907,8 @@ class NightmareDialog(Dialog):
             return [("None of this song's difficulties has the streams to test your speed on." if self.mappers else "Reading the song…", DIM_TEXT)]
         if m is None:
             return [("Another version comes after the kinds and levels that aren't written yet…"
-                     if (self.kind, self.tempo, self.level) in self.made else
+                     if (self.kind, self.shown, self.level) in self.made else
+                     "It's written when you let go." if self.dragged is not None else
                      "Writing it…" if self.kind == "snaps" else "Writing it from your weak spots…", DIM_TEXT)]
         original = len(m.backbone.beatmap.hit_objects)
         speeds = "  ·  ".join(f"1/{s} at {gap:.0f} ms (1/4 at {15000 / gap:.0f} BPM) {share:.0%}"
@@ -858,7 +916,8 @@ class NightmareDialog(Dialog):
         if self.kind == "speed":
             return [(f"{len(m.notes):,} notes  ·  longest stream {m.longest_stream:,}  ·  the song at {m.backbone.rate:.2f}x, pitch kept", TEXT_COL),
                     (f"Streams: {speeds}", TEXT_COL),
-                    (f"The fastest you've really played long streams is about {15000 / self.weak.limit:.0f} BPM.", DIM_TEXT)]
+                    (f"The fastest you've really played long streams is about {15000 / self.weak.limit:.0f} BPM." if self.weak.plays_streams else
+                     "Your limit isn't known yet: that takes more long streams.", DIM_TEXT)]
         lines = [(f"{len(m.notes):,} notes, built on [{m.backbone.beatmap.version}] ({original:,})  ·  "
                   f"longest stream {m.longest_stream:,}", TEXT_COL),
                  (f"Odd snaps: {m.snap_mix[0]:.0%} of the gaps in patterns  ·  " + "  ·  ".join(f"{s} {x:.0%}" for s, x in m.snap_mix[1][:3])
@@ -866,12 +925,17 @@ class NightmareDialog(Dialog):
                   if self.kind == "snaps" else f"Streams: {speeds}" if speeds else "No streams", TEXT_COL),
                  ("Weak spots: " + "  ·  ".join(f"{k} {n:,} (was {was:,})" for k, n, was in m.drills) if m.drills else
                   "No more weak spots than the original", TEXT_COL)]
-        wanted = self._stars(self.tempo)[self.level]
-        if m.stars < wanted - OFF:
+        wanted = self._stars(self.shown)[self.level]
+        if m.is_copy:
+            lines[1:] = [(f"Hardly anything in it changed: it's [{m.backbone.beatmap.version}] over again.", TEXT_COL)]
+        if m.is_copy and m.stars <= wanted + OFF:
+            lines.append(("Your Songs folder has too few hard taiko maps at this speed to learn patterns from." if m.stars < wanted - OFF else
+                          "That difficulty already is what this level asks for. Try another level, kind or song speed.", DIM_TEXT))
+        elif m.stars < wanted - OFF:
             lines.append(("It can't get harder without breaking the song's rhythm. A faster song can.", DIM_TEXT))
         elif m.stars > wanted + OFF:
             lines.append(("It can't get easier: this song has no easier difficulty to build on"
-                          + (" at this speed." if self.tempo else "."), DIM_TEXT))
+                          + (" at this speed." if self.shown != 1 else "."), DIM_TEXT))
         return lines
 
 
