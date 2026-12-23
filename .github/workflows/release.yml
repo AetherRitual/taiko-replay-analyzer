@@ -1,0 +1,33 @@
+# A tag like v1.2.3 becomes a draft release with the Windows installer — docs/app.md §8
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt -r windows/requirements.txt pytest
+      - name: The tag matches version.py
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(python -c 'from version import VERSION; print(VERSION)')"
+      - name: Unit tests
+        run: python -m pytest -q
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+      - run: python windows/build.py
+      - name: Draft release
+        shell: bash
+        run: gh release create "$GITHUB_REF_NAME" build/TaikoReplayAnalyzer-Setup.exe --draft --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

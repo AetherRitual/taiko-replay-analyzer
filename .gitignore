@@ -20,3 +20,6 @@ __pycache__/
 
 # Virtual environment (created by run.bat)
 .venv/
+
+# The Windows build (windows/build.py)
+build/
