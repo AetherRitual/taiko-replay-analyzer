@@ -4,9 +4,9 @@ Context for Claude Code sessions on this repo. Read this first, every session.
 
 ## What this project is
 
-`taiko-replay-analyzer` — a pygame-based desktop tool for analyzing osu!Taiko `.osr` replays. Parses replays + beatmaps, computes hit accuracy / UR / playstyle / pattern stats, and visualizes everything in a real-time replay viewer with a per-player profile system.
+`taiko-replay-analyzer` — a pygame-based desktop app for analyzing osu!Taiko `.osr` replays. Parses replays + beatmaps, computes hit accuracy / UR / playstyle / pattern stats, and visualizes everything in a real-time replay viewer with a per-player profile system.
 
-Single-developer hobby project. Python 3.11+, pygame 2.x, no other runtime deps.
+Single-developer hobby project, used by other players too: an installer on Windows, from source on Linux (`docs/app.md`). Python 3.11+, pygame 2.x, no other runtime deps.
 
 ## Current state
 
@@ -14,14 +14,16 @@ The codebase is mid-rewrite. Replay parsing, beatmap parsing and UR computation 
 
 A formal spec for the rewrite exists at `docs/playstyle-detection.md`. **Read it before doing anything in `analyzer.py` or pattern-related code.** Every change to playstyle / pattern code must trace back to a section of the spec.
 
-## Direction (from 2026-12-04)
+## Direction
 
-The fundamentals are done; the tool is now tailored to the author's own practice. Commit 132c584 is the last general-purpose ("plug and play") version. The goals, roughly in order:
+**From 2026-12-23: an app normal people can run** (`docs/app.md`, v1 done 2026-12-23): a Windows installer, a first launch that takes the player's own replays from osu!, and comparison numbers that come with the app. All of the author's practice tools stay in it and have to work on anyone's computer: no paths, names or folders of the author's in the code.
+
+The practice tools (from 2026-12-04), roughly in order:
 
 1. **Practice diffs** (`docs/practice-diffs.md`): one button turns a problem part (±15 s of context) into a new difficulty in the map's folder. Done in v1.
 2. **Workspace 15 desk** (v1 done 2026-12-04): the app lives on Hyprland workspace 15 (Super+AltGr+5), like the author's Quickshell desks on 9 and 11–14 (`~/.config/quickshell/dashboard`, `widgets/Desk.qml`). A desk shows the analysis from a JSON CLI in this repo, and the pygame viewer opens on workspace 15 over it to watch replays.
 3. **Why it went wrong** (`docs/deep-analysis.md`, v1 done 2026-12-18): the viewer's Deep tab explains each mistake by likely cause, with advice, and compares the two hands; the profile's Deep tab adds it up over all plays and lists the places they keep missing. The author's main question is whether their other hand is weaker.
-4. **Nightmare maps** (`docs/nightmare-maps.md`, v2 done 2026-12-20): from the profile screen, pick a song and a kind (stamina, tech, gaps, everything) and get a new difficulty written from the player's weak spots, at a chosen star rating taken from their own last plays. v1 made up its own patterns and didn't play well; v2 puts together measures real mappers wrote (a study of the author's whole Songs folder, spec §5); its tech maps follow whole passages of real tech maps (§7). The speed kind is the song itself sped up to the player's limit, and the others can be written for the sped-up song too (§14; needs ffmpeg). Odd snaps (§15) is a tech map with 1/12, 1/16, 3/16, 1/5… groups set in where the mappers of the hardest tech maps put them (from the author's examples, 2026-12-21). Scroll speed changes as a mapper's do (§16, 2026-12-21).
+4. **Nightmare maps** (`docs/nightmare-maps.md`, v2 done 2026-12-20): from the profile screen, pick a song and a kind (stamina, tech, gaps, everything) and get a new difficulty written from the player's weak spots, at a chosen star rating taken from their own last plays. v1 made up its own patterns and didn't play well; v2 puts together measures real mappers wrote (a study of the author's whole Songs folder, spec §5); its tech maps follow whole passages of real tech maps (§7). The speed kind is the song itself sped up to the player's limit, and the others can be written for the sped-up song too, at any speed on a slider (§14; needs ffmpeg). Checked with 13 other players, beginners and small Songs folders on 2026-12-23 (§17): test changes with their data too, not only the author's. Odd snaps (§15) is a tech map with 1/12, 1/16, 3/16, 1/5… groups set in where the mappers of the hardest tech maps put them (from the author's examples, 2026-12-21). Scroll speed changes as a mapper's do (§16, 2026-12-21).
 5. **Problem/pattern profile → map scan:** find a player's likely problem parts in a map they haven't played, and make practice diffs from them.
 
 Still true:
@@ -33,8 +35,11 @@ Still true:
 
 ```
 main.py              # CLI tools; with no tool option starts the app
+version.py           # the version; a release's tag must match it
 app.py               # the app: window, top bar menus, dialogs, background jobs, start page
 compare_view.py      # two plays of one map side by side
+osu_install.py       # where osu! is and who is signed in — docs/app.md §3
+osu_replays.py       # the replays osu! keeps of every score, and new ones — docs/app.md §4
 osr_parser.py        # .osr binary parser (correct, leave alone)
 osr_header.py        # .osr header only (fast); separate because osr_parser.py's source keys the summary cache
 osu_parser.py        # .osu beatmap parser + hit windows (spec §2.1)
@@ -56,6 +61,7 @@ mapping.py           # how mappers write: every measure of the Songs folder's ha
 stars.py             # osu!'s star rating for taiko — docs/nightmare-maps.md §9
 scroll.py            # scroll speed: changes kept out of patterns, and made as mappers do — docs/nightmare-maps.md §10, §16
 passages.py          # tech maps: passages of real ones, woven to fit a song — docs/nightmare-maps.md §7
+ffmpeg.py            # finds ffmpeg, or downloads it on Windows — docs/app.md §7
 speedup.py           # a chart and its song at a higher speed (ffmpeg) — docs/nightmare-maps.md §14
 snaps.py             # odd snaps: tech with odd groups set in as hard tech mappers do — docs/nightmare-maps.md §15
 nightmare.py         # nightmare maps: a song's difficulty written from weak spots — docs/nightmare-maps.md
@@ -69,10 +75,14 @@ audio.py             # song playback at any speed (pitch follows speed)
 skin.py              # skin asset loading
 ui_common.py         # shared font/color constants
 config.py            # config.txt key=value reader
-mass_add.py          # batch helpers: one Songs-folder scan for many replays
-run.bat              # Windows launcher
+examples.py          # makes examples.json.gz, the numbers of the players everyone is compared with — docs/app.md §5
+                     #   (run it after any change to the analysis)
+mass_add.py          # batch helpers: one scan of the beatmap folders, many replays read at once
+windows/             # the installer: build.py, PyInstaller and Inno Setup — docs/app.md §8
+.github/workflows/   # release.yml: a v1.2.3 tag becomes a draft release with the installer
+run.bat              # running from source on Windows
 skin/                # default skin assets
-docs/                # specs and architecture notes
+docs/                # specs, the user manual, the README's pictures
 tests/               # unit tests + fixtures; `pytest -m corpus` validates the classifier
                      #   against `player profile replays/` (local only, needs Songs folder)
 ```
@@ -83,7 +93,7 @@ tests/               # unit tests + fixtures; `pytest -m corpus` validates the c
 - Type hints on public functions and dataclasses. Internal helpers can skip them when obvious.
 - `dataclass` for data containers. `@dataclass(frozen=True)` for immutable records.
 - No external deps beyond pygame for runtime. Test deps (pytest) are fine.
-- Code must run on both pygame 2.x and pygame-ce. `requirements.txt` and `run.bat` install pygame-ce, because pygame 2.6.1 has no Windows wheels past Python 3.13. Verified on Windows Python 3.15 under Wine, 2026-10-19.
+- Code must run on both pygame 2.x and pygame-ce. `requirements.txt`, `run.bat` and the installer use pygame-ce, because pygame 2.6.1 has no Windows wheels past Python 3.13. Verified on Windows Python 3.15 under Wine, 2026-10-19.
 - Avoid local imports inside function bodies — they usually mean a module structure problem. If you hit a circular import, surface it for discussion rather than papering over it.
 - Format with whatever; don't bikeshed.
 
