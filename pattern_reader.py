@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from presses import ExtraPress, Press, meant_presses
+
 if TYPE_CHECKING:
     from osr_parser import OsrReplay
     from osu_parser import BeatmapInfo
@@ -98,6 +100,12 @@ class NoteRecord:
     is_first_in_stream: bool
     is_last_in_stream: bool
 
+    # What was really pressed for it, also on a miss — docs/deep-analysis.md §2
+    press: Press | None = None
+
+    # Rhythm of the gap from the previous note: 4 = 1/4 of a beat; None if it fits no snapping (§3.2)
+    gap_snap: int | None = None
+
 
 # ---------------------------------------------------------------------------
 # Snapping + density bucketing — §3.2
@@ -109,6 +117,9 @@ NEVER_STREAM_GAP_MS  = 110.0   # set from data: ~50% alt and falling above this
 FAST_GAP_MS          = 50.0    # placeholder — no behavioural boundary in data yet
 
 _DIVISORS = [1, 2, 3, 4, 6, 8]
+
+GAP_SNAPS = (1, 2, 3, 4, 6, 8, 12, 16)
+GAP_SNAP_TOLERANCE = 0.06
 
 
 def _beat_snap(note_time: float, tp_time: float, beat_len: float) -> int:
@@ -136,6 +147,14 @@ def _gap_divisor(gap_ms: float, beat_len: float) -> int:
         return 4
     ratio = beat_len / gap_ms
     return min(_DIVISORS, key=lambda d: abs(d - ratio))
+
+
+def gap_snap(gap_ms: float, beat_len: float) -> int | None:
+    """The gap as 1/N of a beat (§3.2); None if it's longer than a beat or fits no snapping."""
+    if gap_ms <= 0 or beat_len <= 0:
+        return None
+    snap = min(GAP_SNAPS, key=lambda n: abs(gap_ms * n / beat_len - 1))
+    return snap if abs(gap_ms * snap / beat_len - 1) <= GAP_SNAP_TOLERANCE else None
 
 
 _SNAP_LABEL: dict[int, str] = {
@@ -339,6 +358,8 @@ def read_patterns(
         for pos, note_idx in enumerate(stream):
             stream_map[note_idx] = (sid, pos)
 
+    presses, _ = _meant(results, events, replay, beatmap)
+
     # --- Build NoteRecords ---
     records: list[NoteRecord] = []
     for idx, nr in enumerate(results):
@@ -404,9 +425,23 @@ def read_patterns(
             stream_position  = stream_pos,
             is_first_in_stream = is_first,
             is_last_in_stream  = is_last,
+            press              = presses[idx],
+            gap_snap           = gap_snap(prev_gap, _beat_grid_at(note_times[idx - 1], beatmap)[1]) if idx > 0 else None,
         ))
 
     return records
+
+
+def extra_presses(replay: "OsrReplay", beatmap: "BeatmapInfo") -> list[ExtraPress]:
+    """The presses meant for no note — docs/deep-analysis.md §2."""
+    events = _filter_gameplay_hits(replay.hit_events)
+    results = _match_hits_to_notes(events, beatmap, replay.mods, is_lazer_replay(replay))
+    return _meant(results, events, replay, beatmap)[1]
+
+
+def _meant(results, events, replay, beatmap) -> tuple[list[Press | None], list[ExtraPress]]:
+    spans = [(o.time, o.end_time) for o in beatmap.hit_objects if o.kind not in (NOTE_DON, NOTE_KAT)]
+    return meant_presses(results, events, spans, replay.mod_rate, beatmap.hit_windows(replay.mods))
 
 
 # infer_layout() removed — see §3.5. Layout is a Phase 2 classifier output.

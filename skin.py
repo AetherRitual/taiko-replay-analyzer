@@ -1,6 +1,5 @@
 """Load and cache osu! skin assets for the Taiko replay viewer."""
 from pathlib import Path
-from functools import lru_cache
 import pygame
 
 DEFAULT_SKIN = Path(__file__).parent / "skin"
@@ -35,8 +34,6 @@ class SkinLoader:
         self._raw: dict[str, pygame.Surface | None] = {}
         # Scaled note cache: (kind, is_big, diameter) -> Surface
         self._notes: dict = {}
-        self._drum: dict = {}   # size -> Surface
-        self._hit_res: dict = {}  # (result_name, h) -> Surface
         self._roll: dict = {}     # (w, h) -> Surface
 
     # ------------------------------------------------------------------
@@ -97,78 +94,6 @@ class SkinLoader:
         return result
 
     # ------------------------------------------------------------------
-    # Hit zone drum
-    # ------------------------------------------------------------------
-
-    def drum_surface(self, drum_h: int) -> pygame.Surface | None:
-        """Return composited drum half-image for left-edge rendering.
-
-        drum_h: pixel height to render the drum at (typically ~3× lane height).
-        The images are right-half-circles; the drum center is off the left edge of
-        the screen.  Blit the returned surface at (0, cy - drum_h // 2).
-        """
-        if drum_h in self._drum:
-            return self._drum[drum_h]
-
-        outer = self._load_raw('taiko-drum-outer.png')
-        inner = self._load_raw('taiko-drum-inner.png')
-
-        if outer is None and inner is None:
-            self._drum[drum_h] = None
-            return None
-
-        # Outer defines the canvas width (maintains aspect ratio relative to its height)
-        if outer:
-            ow, oh = outer.get_size()
-            out_w = max(1, int(ow * drum_h / oh))
-            scaled_outer = _scale_wh(outer, out_w, drum_h)
-            surf_w = out_w
-        else:
-            iw, ih = inner.get_size()
-            surf_w = max(1, int(iw * drum_h / ih))
-
-        result = pygame.Surface((surf_w, drum_h), pygame.SRCALPHA)
-
-        if outer:
-            result.blit(scaled_outer, (0, 0))
-
-        if inner:
-            iw, ih = inner.get_size()
-            # Scale inner relative to outer's natural height (preserves their ratio)
-            ref_oh = outer.get_size()[1] if outer else ih
-            in_h = max(1, int(drum_h * ih / ref_oh))
-            in_w = max(1, int(iw * in_h / ih))
-            scaled_inner = _scale_wh(inner, in_w, in_h)
-            # Centre inner vertically within the surface
-            iy = (drum_h - in_h) // 2
-            result.blit(scaled_inner, (0, iy))
-
-        self._drum[drum_h] = result
-        return result
-
-    # ------------------------------------------------------------------
-    # Hit result judgments
-    # ------------------------------------------------------------------
-
-    def hit_result_surface(self, result_name: str, height: int) -> pygame.Surface | None:
-        key = (result_name, height)
-        if key in self._hit_res:
-            return self._hit_res[key]
-
-        names = {'300': 'taiko-hit300.png', '100': 'taiko-hit100.png',
-                 'miss': 'taiko-hit0.png',  '100k': 'taiko-hit100k.png'}
-        img = self._load_raw(names.get(result_name, ''))
-        if img is None:
-            self._hit_res[key] = None
-            return None
-
-        iw, ih = img.get_size()
-        w = int(iw * height / ih)
-        scaled = _scale_wh(img, w, height)
-        self._hit_res[key] = scaled
-        return scaled
-
-    # ------------------------------------------------------------------
     # Drum roll bar
     # ------------------------------------------------------------------
 
@@ -199,22 +124,9 @@ class SkinLoader:
         return result
 
     # ------------------------------------------------------------------
-    # Barlines
-    # ------------------------------------------------------------------
-
-    def barline_surface(self, h: int) -> pygame.Surface | None:
-        img = self._load_raw('taiko-barline.png')
-        if img is None:
-            return None
-        iw, ih = img.get_size()
-        return _scale_wh(img, max(1, int(iw * h / ih)), h)
-
-    # ------------------------------------------------------------------
     # Invalidate cached scaled assets on resize
     # ------------------------------------------------------------------
 
     def invalidate_scaled(self):
         self._notes.clear()
-        self._drum.clear()
-        self._hit_res.clear()
         self._roll.clear()

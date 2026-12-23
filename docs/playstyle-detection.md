@@ -143,6 +143,7 @@ NoteRecord {
   is_big               # bool, finisher in chart
 
   snapping             # 1/1 | 1/2 | 1/3 | 1/4 | 1/6 | 1/8 | ...
+  gap_snap             # the gap from the previous note as a part of a beat (§3.2); null if it fits none
   density_bucket       # slow | main | fast (derived from stream links per §3.2)
 
   hit_quality          # 300 | 100 | miss
@@ -165,6 +166,9 @@ NoteRecord {
   stream_position      # int, 0-indexed within stream
   is_first_in_stream   # bool
   is_last_in_stream    # bool
+
+  press                # the key press meant for the note, also on a miss; null if there was none
+                       #   (docs/deep-analysis.md §2; used only by the deep analysis and the hand counts)
 }
 ```
 
@@ -177,6 +181,8 @@ The note record is the atomic unit. Everything downstream operates on the note r
 ### §3.2 Snapping and density buckets
 
 **Snapping** is the rhythmic subdivision the player *perceives* each note as. It is the finest subdivision implied by either (a) the note's phase relative to the active timing point, or (b) the chart gap to an adjacent note. A note on the downbeat of a 1/4 stream is a 1/4 note, not a 1/1 note. Snapping is informational — it serves pattern consumers (§8) — and does **not** drive density or streams.
+
+**Gap snapping** (`gap_snap`) is the rhythm of one gap: the chart gap from the previous note as 1/1, 1/2, 1/3, 1/4, 1/6, 1/8, 1/12 or 1/16 of the beat active at the previous note, within `GAP_SNAP_TOLERANCE` (6%). A gap longer than a beat, or one that fits none of them, has none. The note's own snapping can't be used for rhythm: a 1/4 note after a 1/2 gap is a 1/4 note.
 
 **Density bucket** is determined mainly by physical speed, not notation. Hand behaviour depends on how many milliseconds the player has between notes: a 1/8 on a half-BPM-mapped chart is a normal stream, and 1/4 at 250 BPM is alternated exactly like 1/4 at 180 BPM. Only in a narrow transition zone does the perceived rhythm also matter.
 
@@ -603,7 +609,7 @@ Distance is Euclidean. A profile with any component null is left out of the comp
 
 ### §5.9 What problem detection doesn't do
 
-- No recommendations or fixes ("try alternating here").
+- No recommendations or fixes ("try alternating here"). The deep analysis makes them (docs/deep-analysis.md).
 - No pattern-level weakness: that is §8.1.
 - No UI. Feeding `alt_break` and `off_style` into the viewer is a later UI change.
 - Doesn't change the existing accuracy problems (§5.3).
@@ -663,7 +669,7 @@ The note record (§3.1) carries enough information to support all of these witho
 
 Items 3 and 4, plus a speed-change breakdown, are specified in §8.1. It replaces the old 4-note window analysis (`pattern_analysis.py`).
 
-### §8.1 Pattern weakness (v1)
+### §8.1 Pattern weakness (v2)
 
 **Purpose.** Find the stream patterns a player hits worse than their speed alone explains, and show how they were played.
 
@@ -682,16 +688,25 @@ Items 3 and 4, plus a speed-change breakdown, are specified in §8.1. It replace
 
 #### Notes and contexts
 
-Only stream notes (§3.3) count, the first note of a stream included. Each is counted in up to three breakdowns:
+v2 (2026-12-18, the author asked for more information, other snappings and gaps) adds the last five rows. The first three count stream notes (§3.3) only, the first note of a stream included.
 
 | Breakdown | Key of a note | Values |
 |---|---|---|
 | **Colour pattern** | the colours of the note and up to `PATTERN_NOTES − 1` notes before it, within the same stream | e.g. `KDDKD`; shorter when the stream started less than `PATTERN_NOTES` notes ago, marked as such (`\|DK` = the stream's 2nd note) |
 | **Stream position** | the note's 0-based position in its stream, capped | 0, 1, …, `POSITION_CAP`+ |
 | **Speed change** | real gap into the note ÷ the previous gap, notes at position ≥ 2 only | faster < `CHANGE_FASTER`, slower > `CHANGE_SLOWER`, else even |
+| **Snapping** | the `gap_snap` of the gap into the note, in streams or not | `1/2`, `1/4`, `1/6`, … |
+| **Snapping change** | the previous gap's snapping → this gap's, when they differ; stream notes at position ≥ 2 | `1/4→1/6` |
+| **Gap** | the last note of a burst, the empty steps, the first note after it | `K·K` (one empty step), `D··K` (two), up to `MAX_EMPTY_STEPS` |
+| **Finger** | the finger that plays the note and the one its hand played two notes earlier | left kat after left kat |
+| **Colour pattern or gap at one snapping** | as above, but every gap has the same snapping | `1/6 KDDKD`, `1/4 K·K` |
 
+- **Gap.** A burst is two or more notes at stream speed (real gap ≤ `NEVER_STREAM_GAP_MS`). The gap after it is 2, 3 or 4 of the burst's steps long (±`EMPTY_STEP_TOLERANCE` of a step), so 1, 2 or 3 steps are empty, and another burst follows: the next note comes within one step. (A lone note after a gap is played differently, usually by the other hand.) The judged note is the first one after the gap. The author's own worst spot is the reason for it: a pattern ending in K, one empty 1/4, and the next one starting with K.
+- **Finger.** Stream notes at position ≥ 2 played strictly by turns (hand A, B, A), with gaps within 15% of each other. The finger is that of the press meant for the note (docs/deep-analysis.md §2), so a miss counts for the finger that made it.
+- **At one snapping.** The run of notes with that gap snapping takes the stream's place: the pattern is cut and marked (`|`) where the run starts. It doesn't have to be at stream speed, so 1/2 and 1/3 patterns count at any speed. Kept for `PATTERN_SNAPS`. These are shown, and flagged, only when that snapping is chosen: the same notes are already in the first rows.
+- A snapping is what the map says. Maps with half the BPM write 1/4 streams as 1/8, so the real speed is shown next to it.
 - **Big notes** count as their colour. Separating them added no predictive value (held-out test below).
-- **Rhythm** is covered by speed (expected rate) and speed change, not by the key. Splitting colour patterns by snapping would cut the data per key without a measured gain.
+- **Rhythm** is covered by speed (expected rate) and speed change in the stream-wide colour patterns. They are also kept per snapping.
 - **The judged note** is the last of the pattern. Its result is the only one counted. A pattern's earlier notes are its lead-in. Patterns are shown as the lead-in, an arrow, then the judged note (`KDDK → D`).
 
 #### Flagging
@@ -701,7 +716,7 @@ For a context with `n` notes, `observed` non-300s and `expected` = Σ expected r
 - **Flag** when all of these hold:
   - `observed − expected ≥ PATTERN_MIN_EXCESS`
   - `P(X ≥ observed) < PATTERN_ALPHA`, with X ~ Poisson(`expected`)
-  - when at least `MIN_PEERS` peers have the context with `expected ≥ PATTERN_PEER_MIN_EXPECTED`: `ratio ≥ PATTERN_PEER_RATIO × median peer ratio`. With fewer peers, the peer condition is skipped and the finding says so.
+  - when at least `MIN_PEERS` peers have the context with `expected ≥ PATTERN_PEER_MIN_EXPECTED`: `ratio ≥ PATTERN_PEER_RATIO × median peer ratio`. With fewer peers, `ratio ≥ PATTERN_PEER_RATIO` and the finding says so: with millions of notes even 1.05× is statistically clear.
 
 Flags are ordered by excess (`observed − expected`), largest first.
 
@@ -711,12 +726,18 @@ For a flagged **full-length** colour pattern, the notes are split by the hand se
 - its share of the pattern's notes
 - its ratio
 
+For a gap it is the hand before the gap and the hand after it (`L→L`).
+
 This shows whether a pattern is weak in general or only when played a certain way. For example, the same pattern may be fine when started from the other hand.
+
+#### What is kept per context
+
+Notes, non-300s, expected non-300s, misses, and the average timing of the hits (real ms). For the player's stored stats also the notes and non-300s per speed (5ms bins), so a pattern can be shown at each speed next to what that speed predicts.
 
 #### Outputs
 
-- **Player (profile):** built with the stored playstyle profile (§5.2) from the same batch of replays, stored with it. Expected rates use that batch's `non300_curve`. Output: the flags of all three breakdowns, each with `n`, `observed`, `expected`, ratio and median peer ratio; hand breakdowns for flagged colour patterns; the ratio of every stream position and speed change, flagged or not.
-- **Replay:** the same breakdowns for the one replay. Expected rates use the replay's **own** `non300_curve`, so a hard map doesn't make every pattern look weak. Peers are compared by their stored player ratios. Next to it: the player's flagged contexts from their stored profile, with this replay's `n` / `observed` / `expected` for each.
+- **Player (profile):** built with the stored playstyle profile (§5.2) from the same batch of replays, stored with it. Expected rates use that batch's `non300_curve`. Output: the flags of all breakdowns, each with `n`, `observed`, `expected`, ratio and median peer ratio; hand breakdowns for flagged colour patterns; the ratio of every snapping, finger, stream position and speed change, flagged or not; the ratio per half-year, where `expected ≥ TREND_MIN_EXPECTED` (fewer notes only show noise).
+- **Replay:** the same breakdowns for the one replay. Expected rates use the replay's **own** `non300_curve`, so a hard map doesn't make every pattern look weak. A snapping is the exception: in one replay nearly all notes at a speed have the same snapping, so it would be compared with itself. Its expected count is what the player usually loses at that snapping and those speeds (their stored counts per speed). Peers are compared by their stored player ratios. Next to it: the player's flagged contexts from their stored profile, with this replay's `n` / `observed` / `expected` for each.
 
 #### Thresholds
 
@@ -729,7 +750,12 @@ This shows whether a pattern is weak in general or only when played a certain wa
 | `PATTERN_MIN_EXCESS` | 5 | non-300s above expected |
 | `PATTERN_PEER_RATIO` | 1.25 | |
 | `PATTERN_PEER_MIN_EXPECTED` | 5 | a peer's ratio counts only from this much expectation |
-| `HAND_MIN_SHARE` | 0.05 | |
+| `HAND_MIN_SHARE` | 0.05 | rarer hand sequences are stored together as "other" |
+| `TREND_MIN_EXPECTED` | 10 | a half-year's ratio is ±30% by chance at this point |
+| `USUAL_MIN_NOTES` | 50 | at one speed; with fewer, the player's average at that snapping is used |
+| `MAX_EMPTY_STEPS` | 3 | |
+| `EMPTY_STEP_TOLERANCE` | 0.12 | of a step |
+| `PATTERN_SNAPS` | 1/2, 1/3, 1/4, 1/6, 1/8 | |
 
 #### Evidence (corpus: 11 players, 988 replays with beatmaps)
 
@@ -757,6 +783,12 @@ So colour, position and speed change are kept as separate breakdowns, and the co
 - On real data, 19% of replays (190/988) have at least one flag.
 - Split-half (even vs odd replays): fewer flags reproduce than with 4 notes, since each pattern has half the data. For example, Pied wagtail 6 of 10/10, the author 5 of 10/7, GamersDecision 2 of 5/11. A player-level flag needs the whole batch. A single half isn't enough.
 
+**Snappings, gaps and fingers** (v2, 12 players' stored replays, 2026-12-18):
+- Not noise: the shuffled corpus gives 0–0.07 flags per player for all streams and for each snapping (5 shuffles).
+- The author's K, one empty step, K is 1.51× (55k notes) against 1.03× for other players, and 1.69× when the left hand plays both sides of the gap (0.85× for the right). One empty step is flagged for a K after the gap only.
+- 1/3 notes are the author's largest single loss: 1.92× against 1.21×.
+- Changing from 1/6 back to 1/4 is hard for everyone (author 3.7×, others 6.2×), so it isn't flagged.
+
 **Peer condition.** It keeps personal weaknesses and drops shared ones:
 - Singletapper: DKDDD 2.9× vs peers 1.3×.
 - Full-alt player: KKKKK 4.7× vs 1.9×, DDKDK, KDKKK.
@@ -772,12 +804,12 @@ So colour, position and speed change are kept as separate breakdowns, and the co
 Corpus checks (`pytest -m corpus`):
 - The singletapper has a flagged colour pattern ending KDDD.
 - The full-alt player has one ending KKKK.
-- Shuffling outcomes within speed bins flags at most 0.1 contexts per player, averaged over 5 shuffles. About 600 tests per shuffle at α = 0.001 make the odd chance flag expected.
+- Shuffling outcomes within speed bins flags at most 0.1 contexts per player, averaged over 5 shuffles, for all streams and for each snapping on its own. The many tests at α = 0.001 make the odd chance flag expected.
 
 #### What it doesn't do
 
 - No recommendations ("start KKDKD from the left").
-- No location in time. Replay findings are counts, not marked spots on the timeline.
+- The profile doesn't say where in which map. In a replay, clicking a pattern goes to the next place it wasn't a 300.
 - Notes outside streams are left to the speed curve and weak zones (§5.6).
 
 ---

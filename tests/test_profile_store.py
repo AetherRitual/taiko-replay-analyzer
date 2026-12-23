@@ -75,7 +75,7 @@ def test_old_json_profiles_are_imported_once(tmp_path, monkeypatch):
 
 
 def test_saving_from_several_threads_keeps_every_replay(pm):
-    p = pm.create_profile("Alpha")
+    pm.create_profile("Alpha")
 
     def add(prefix):
         own = store.ProfileManager()

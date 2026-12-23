@@ -1,6 +1,5 @@
 """The beatmap index: MD5 → .osu file, for osu!stable's Songs folder and lazer's files folder."""
 import hashlib
-import os
 import shutil
 from pathlib import Path
 

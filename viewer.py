@@ -2,27 +2,31 @@
 import math
 import datetime
 import statistics
+import threading
+import traceback
 from collections import Counter
+from collections.abc import Callable
 from bisect import bisect_left, bisect_right
 import pygame
 import pygame.gfxdraw
 
 import config as cfg
 from ui_common import (sysfont as _sysfont, FONT_PREF as _FONT_PREF,
-                       FONT_MONO_PREF as _FONT_MONO_PREF, draw_colour_pattern)
+                       FONT_MONO_PREF as _FONT_MONO_PREF)
 
 from osr_parser import OsrReplay, KEY_M1, KEY_M2, KEY_K1, KEY_K2
 from osu_parser import BeatmapInfo, NOTE_DON, NOTE_KAT, NOTE_ROLL, NOTE_SPIN, rate_adjusted_od
 from analyzer import AnalysisResult, HIT_300, HIT_100, HIT_MISS, ProblemSection
 from skin import SkinLoader, DEFAULT_SKIN
 from audio import HitScheduler, HitSounds, SilentSong, SongPlayer
-from profile import MAX_CHART_BPM, MIN_CHART_BPM
 from classifier import (label as playstyle_label, main_style,
                         ROLL_RATE, FULL_ALT_GAP_ALT, SINGLETAP_BAND_ALT, MAIN_HAND_BIAS)
 from problems import ReplayPlaystyle, BREAK_SEVERITY_COSTLY
+from deep_view import DeepTab
+from pattern_view import PatternTab
+from explain import DeepAnalysis
 from pattern_reader import Hand
-from pattern_stats import (Breakdown, ReplayPatterns, describe, hand_breakdown,
-                           poisson_sf, START)
+from pattern_stats import ReplayPatterns
 
 # ---------------------------------------------------------------------------
 # Base (virtual) resolution — 1920×1080 target
@@ -41,6 +45,7 @@ ROW_SPLIT   = 327    # y: gameplay area ends / data area begins (left col only)
 # Colors
 # ---------------------------------------------------------------------------
 BG          = (18,  20,  28)
+GRAPH_BG    = (18,  20,  32)   # inside the Data tab's graphs
 PANEL_BG    = (22,  24,  36)
 LANE_BG_COL = (24,  26,  36)
 HIT_ZONE_BG = (30,  33,  48)
@@ -112,6 +117,8 @@ SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 FPS_CAP = 500   # frames per second; drawing usually limits it well before this
 HIT_TICK_FADE_S = 3.0   # hit error ticks fade out over this many real seconds
 ISSUES_TAB = 3          # index of the Issues tab
+PATTERN_TAB = 1         # … the Pattern Analysis tab
+DEEP_TAB = 4            # and of the Deep tab
 
 # Key Overlay tab: modelled on the keyoverlay project (key box, live bar while held,
 # released bars scrolling up). Distances are virtual px; speeds per ms of song time.
@@ -138,10 +145,8 @@ OPAQUE_MASKS = (0xFF0000, 0x00FF00, 0x0000FF, 0)   # 32-bit RGB, no alpha channe
 WHEEL_STEP_FRAC = 1 / 6   # one wheel notch moves this share of the visible note window
 WHEEL_EASE      = 18.0    # per second; how quickly a wheel scroll glides to its target
 
-PATTERN_ROWS = 6   # rows per list in the Pattern Analysis tab
 
 VOLUME_SLIDERS = (("music", "Music"), ("hits", "Hits"))
-KNOWN_HERE_ALPHA = 0.05   # a known weak spot is marked bad in this replay below this
 
 
 def beat_ticks(timing_points, t0: float, t1: float) -> list[tuple[float, int]]:
@@ -359,6 +364,7 @@ class Viewer:
                  skin_path=DEFAULT_SKIN, profile=None,
                  playstyle: ReplayPlaystyle | None = None,
                  patterns: ReplayPatterns | None = None,
+                 deep: Callable[[], DeepAnalysis] | None = None,
                  esc_to_profile: bool = False, embedded: bool = False):
         # embedded: drawn into existing_screen (a part of an app's window) as is;
         # the app runs the loop and sets self.origin to where that part sits
@@ -390,7 +396,14 @@ class Viewer:
         # Opened from the profile view: Esc goes back there instead of quitting
         self.esc_to_profile = esc_to_profile and profile is not None
         self.playstyle = playstyle  # may be None (portable mode)
-        self.patterns  = patterns   # §8.1; None in portable mode
+        self.pattern_tab = PatternTab(self, patterns)   # §8.1; None in portable mode
+        # The deep analysis is made in the background; its tab fills in when it's done
+        self.deep = DeepTab(self)
+        self._deep_result: list = []
+        if deep is not None:
+            threading.Thread(target=self._make_deep, args=(deep,), daemon=True).start()
+        else:
+            self.deep.message = "The deep analysis needs the beatmap."
         # Portable mode: beatmap has no notes/audio (NullBeatmap)
         self.portable = not bool(beatmap.hit_objects)
 
@@ -405,6 +418,8 @@ class Viewer:
         # Audio
         self.audio_loaded    = False
         self._song: SongPlayer | SilentSong | None = None
+        self._song_loader: threading.Thread | None = None   # decodes the song while the viewer already shows
+        self._song_decoded: SongPlayer | None = None        # what it decoded
         self.music_missing   = False   # the map has no song file: notes and hitsounds only
         self._hitsounds = HitSounds()
         self._scheduler: HitScheduler | None = None   # hitsounds on the song clock
@@ -446,6 +461,17 @@ class Viewer:
         self._hold_median  = {bit: statistics.median(u - d for d, u in p) / replay.mod_rate if p else None
                               for bit, p in self._presses.items()}
         self._graphs_cache = None   # ((W, H), (position, image)) of the static Data tab graphs
+        self._lanes_cache  = None   # (size, image) of the Key Overlay's lane separators
+        # Panels on screen: name → what they show. Only a panel whose key changed is redrawn
+        self._shown: dict[str, tuple] = {}
+        self.dirty: list[pygame.Rect] = []   # what the last frame redrew
+
+        # The lane's objects by time, so a frame only looks at the visible ones
+        self._lane_notes = sorted((o for o in beatmap.hit_objects if o.kind in (NOTE_DON, NOTE_KAT)),
+                                  key=lambda o: o.time)
+        self._lane_times = [o.time for o in self._lane_notes]
+        self._lane_rolls = [o for o in beatmap.hit_objects if o.kind in (NOTE_ROLL, NOTE_SPIN)]
+        self._rec_times  = [r.time_ms for r in playstyle.records] if playstyle is not None else []
 
         # UI
         self.problem_scroll = 0
@@ -494,11 +520,13 @@ class Viewer:
         self._break_notes  = playstyle.break_notes if playstyle else frozenset()
         self._roll_pairs   = playstyle.roll_pairs if playstyle else frozenset()
         self._roll_notes   = frozenset(t for pair in self._roll_pairs for t in pair)
+        self._rolls_from: dict[int, list[int]] = {}
+        for a, b in self._roll_pairs:
+            self._rolls_from.setdefault(a, []).append(b)
 
         # Pre-computed summary data
         self._key_counts     = self._compute_key_counts()
         self._combo_data     = self._compute_combo_data()
-        self._bpm_acc_data   = self._build_bpm_acc_data()   # profile-aware
 
         # Tab state (0 = Data, 1 = Pattern Analysis)
         self._active_tab  = 0
@@ -577,46 +605,6 @@ class Viewer:
             data.append((r.note.time, combo))
         return data
 
-    def _build_bpm_acc_data(self) -> tuple[list, int]:
-        """
-        Return (bpm_acc_list, replay_count).
-        Uses aggregated profile data when available (≥2 replays), else single-replay data.
-        """
-        if self.profile:
-            from profile import ProfileManager
-            pm   = ProfileManager()
-            data = pm.aggregated_bpm_acc(self.profile, min_total=10)
-            n    = len(self.profile.get("replays", []))
-            if len(data) >= 2:
-                return data, n
-
-        # Fall back to this replay only — use effective BPM (raw × mod_rate)
-        from osu_parser import NOTE_DON, NOTE_KAT
-        rate  = self.replay.mod_rate
-        notes = [r for r in self.analysis.note_results
-                 if r.note.kind in (NOTE_DON, NOTE_KAT)]
-        buckets: dict = {}
-        for r in notes:
-            raw_bpm = self.beatmap.bpm_at(r.note.time)
-            if not math.isfinite(raw_bpm):
-                continue   # gimmick timing (beat length ~0): no meaningful BPM
-            eff_bpm = round(raw_bpm * rate / 10) * 10
-            if not MIN_CHART_BPM <= eff_bpm <= MAX_CHART_BPM:
-                continue
-            if eff_bpm not in buckets:
-                buckets[eff_bpm] = {"n300": 0, "n100": 0, "nmiss": 0}
-            b = buckets[eff_bpm]
-            if r.is_great:   b["n300"] += 1
-            elif r.is_good:  b["n100"] += 1
-            else:            b["nmiss"] += 1
-        result = []
-        for bpm, d in sorted(buckets.items()):
-            total = d["n300"] + d["n100"] + d["nmiss"]
-            if total >= 3:
-                acc = (d["n300"] + 0.5 * d["n100"]) / total * 100
-                result.append({"bpm": bpm, "acc": acc, "total": total, **d})
-        return result, 1
-
     def _replay_date(self) -> str:
         try:
             unix_ts = (self.replay.timestamp - 621_355_968_000_000_000) / 10_000_000
@@ -639,14 +627,37 @@ class Viewer:
             return max(o.end_time for o in self.beatmap.hit_objects) + 3000
         return 120000
 
+    def _make_deep(self, make: Callable[[], DeepAnalysis]):
+        try:
+            self._deep_result.append(make())
+        except Exception as e:
+            self.deep.message = f"The deep analysis failed: {e}"
+            traceback.print_exc()
+
     def _load_audio(self):
         p = self.beatmap.audio_path
-        if p.exists():
+
+        def decode():
             try:
-                self._song = SongPlayer(p)
-                self.audio_loaded = True
+                self._song_decoded = SongPlayer(p)
             except Exception as e:
                 print(f"[audio] {e}")
+        if p.exists():
+            self._song_loader = threading.Thread(target=decode, daemon=True)
+            self._song_loader.start()
+        else:
+            self._set_song()
+
+    def _take_song(self, wait: bool = False):
+        """Start using the song once it's decoded; playback that already started joins it."""
+        if self._song_loader is not None and (wait or not self._song_loader.is_alive()):
+            self._song_loader.join()
+            self._song_loader = None
+            self._set_song()
+
+    def _set_song(self):
+        self._song = self._song_decoded
+        self.audio_loaded = self._song is not None
         if not self.audio_loaded and self.beatmap.hit_objects:
             # No song file (lazer keeps songs under names only lazer knows): play
             # silently on the same clock, so the hitsounds still come in time
@@ -793,10 +804,13 @@ class Viewer:
     # Drawing helpers
     # ------------------------------------------------------------------
 
-    def _txt(self, surf, text, x, y, font=None, color=TEXT_COL, anchor="topleft"):
+    def _txt(self, surf, text, x, y, font=None, color=TEXT_COL, anchor="topleft", bg=None):
+        """Text; on a box of bg when given, so lines drawn there don't run through it."""
         font = font or self.f_md
         img  = font.render(str(text), True, color)
         rect = img.get_rect(**{anchor: (x, y)})
+        if bg is not None:
+            pygame.draw.rect(surf, bg, rect.inflate(self.vs(6), 0))
         surf.blit(img, rect)
         return rect
 
@@ -818,7 +832,6 @@ class Viewer:
     def _draw_gameplay(self, surf):
         """Draw the top-left gameplay section: header bar + lane."""
         col_w = self.vx(COL_SPLIT)
-        row_h = self.vy(ROW_SPLIT)
 
         # -- Song/player header bar (top of gameplay area) --
         hh = self.vy(HEADER_H)
@@ -878,7 +891,7 @@ class Viewer:
 
         # Clip rolls and notes to the play area (prevent rendering beyond RIGHT_EDGE)
         old_clip = surf.get_clip()
-        surf.set_clip(pygame.Rect(0, 0, self.vx(RIGHT_EDGE), self.vy(ROW_SPLIT)))
+        surf.set_clip(pygame.Rect(0, 0, self.vx(RIGHT_EDGE), self.vy(ROW_SPLIT)).clip(old_clip))
 
         if self.portable:
             self._txt(surf, "Portable mode — no beatmap loaded",
@@ -941,9 +954,7 @@ class Viewer:
     # ------------------------------------------------------------------
 
     def _draw_rolls(self, surf, cy, lh):
-        for obj in self.beatmap.hit_objects:
-            if obj.kind not in (NOTE_ROLL, NOTE_SPIN):
-                continue
+        for obj in self._lane_rolls:
             x1 = self._note_x(obj.time)
             x2 = self._note_x(obj.end_time)
             if x2 < 0 or x1 > self.vx(RIGHT_EDGE):
@@ -980,10 +991,14 @@ class Viewer:
         r_small = self.vs(NOTE_R)
         r_big   = self.vs(NOTE_R_BIG)
         col_px  = self.vx(COL_SPLIT)
+        # The times at the lane's ends (± 1 px of rounding), then the exact test
+        ms_per_px = APPROACH_MS / max(0.1, self._scroll_speed) / (RIGHT_EDGE - HIT_X) * BASE_W / self.W
+        hit_px = HIT_X * self.W / BASE_W
+        lo = self.game_time + (-r_big - 1 - hit_px) * ms_per_px
+        hi = self.game_time + (col_px + r_big + 1 - hit_px) * ms_per_px
         visible = [
-            obj for obj in self.beatmap.hit_objects
-            if obj.kind in (NOTE_DON, NOTE_KAT)
-            and -r_big <= self._note_x(obj.time) <= col_px + r_big
+            obj for obj in self._lane_notes[bisect_left(self._lane_times, lo):bisect_right(self._lane_times, hi)]
+            if -r_big <= self._note_x(obj.time) <= col_px + r_big
         ]
 
         labels = []   # (x, text, colour) of every visible note's hit offset
@@ -1044,9 +1059,7 @@ class Viewer:
         change). Pairs whose first note was already hit are gone with it.
         """
         w, tick = self.vs(2), self.vs(6)
-        for a, b in self._roll_pairs:
-            if a not in drawn or b not in drawn:
-                continue
+        for a, b in ((a, b) for a in drawn for b in self._rolls_from.get(a, ()) if b in drawn):
             (xa, ra), (xb, rb) = drawn[a], drawn[b]
             y = cy + max(ra, rb) + self.vs(30)
             pygame.draw.line(surf, ROLL_COL_HL, (xa, y), (xb, y), w)
@@ -1154,7 +1167,7 @@ class Viewer:
     # Tab bar
     # ------------------------------------------------------------------
 
-    _TAB_LABELS = ["Data", "Pattern Analysis", "Key Overlay", "Issues"]
+    _TAB_LABELS = ["Data", "Pattern Analysis", "Key Overlay", "Issues", "Deep"]
 
     def _draw_tabs(self, surf):
         col_w = self.vx(COL_SPLIT)
@@ -1195,20 +1208,84 @@ class Viewer:
     # ------------------------------------------------------------------
 
     def _draw_data(self, surf):
-        self._draw_tabs(surf)
-        if self._active_tab == 0:
-            self._draw_data_tab(surf)
-        elif self._active_tab == 1:
-            self._draw_pattern_tab(surf)
-        elif self._active_tab == 2:
+        tab, width = self._active_tab, self.vx(PANEL_X)
+        tabs_top = self.vy(ROW_SPLIT)
+        top = tabs_top + self.vs(TAB_H) + 1
+        bottom = self._bottom_top()
+        self._panel(surf, "tabs", pygame.Rect(0, tabs_top, width, top - tabs_top), tab, self._draw_tabs)
+
+        # What the tab shows besides the parts that move (the hit ticks, the key overlay)
+        key, draw = (tab,), None
+        if tab == 0:
+            draw = self._draw_data_tab
+        elif tab == 1:
+            draw = self._draw_pattern_tab
+            key = (tab, self.pattern_tab.key())
+        elif tab == ISSUES_TAB:
+            draw = self._draw_issues_tab
+            key = (tab, self._issue_filter, self._issue_sel, self.problem_scroll, id(self._issues),
+                   self.on_practice_diff is None, self._hovered(self._issue_list_rects))
+        elif tab == DEEP_TAB:
+            draw = self._draw_deep_tab
+            key = (tab, self.deep.key())
+        if self._panel(surf, "tab", pygame.Rect(0, top, width, bottom - top), key, draw):
+            for name in self._TAB_PARTS:   # they lie on it
+                self._shown.pop(name, None)
+        if tab == 0:
+            x, y, w, h = self._graph_rects()[0]
+            self._panel(surf, "hits", pygame.Rect(x - self.vs(4), y, w + self.vs(8), h),
+                        (self.game_time, self._speed()), self._draw_hits)
+        elif tab == 2:
             self._draw_key_overlay_tab(surf)
-        else:
-            self._draw_issues_tab(surf)
+
         # Every tab: the timeline and controls along the bottom
+        cursor = self._timeline_x(self.game_time)
+        loop = (self._loop, self._loop_mark)
+        self._panel(surf, "bottom", pygame.Rect(0, bottom, width, self.H - bottom),
+                    (cursor, loop, self.playing, self.speed_idx, self._scroll_speed, *self._volumes.values()),
+                    self._draw_bottom)
+
+    _TAB_PARTS = ("hits", "keys", "so far", "judgements")
+
+    def _bottom_top(self) -> int:
+        """Where the tab's area ends and the timeline's begins (with the loop's text above it)."""
+        return self._timeline_top() - self.vs(8)
+
+    def _draw_bottom(self, surf):
         _, (tpos, timeline) = self._static_parts()
         surf.blit(timeline, tpos)
         self._draw_timeline_cursor(surf)
         self._draw_controls(surf)
+
+    def _panel(self, surf, name: str, rect: pygame.Rect, key, draw) -> bool:
+        """
+        Draw a part of the window if what it shows (key) changed since it was last
+        drawn; what's on screen stays otherwise. True if it was drawn.
+        """
+        shown = (tuple(rect), key)
+        if self._shown.get(name) == shown:
+            return False
+        self._shown[name] = shown
+        old_clip = surf.get_clip()
+        surf.set_clip(rect)
+        surf.fill(BG, rect)
+        if draw is not None:
+            draw(surf)
+        if rect.x < self.vx(COL_SPLIT) < rect.right:   # the line before the stats panel
+            x = self.vx(COL_SPLIT)
+            pygame.draw.line(surf, LINE_COL, (x, rect.y), (x, rect.bottom), 1)
+        surf.set_clip(old_clip)
+        self.dirty.append(rect.clip(surf.get_rect()))
+        return True
+
+    def invalidate(self):
+        """Something else was drawn over the viewer, or the window lost its content: redraw all of it."""
+        self._shown.clear()
+
+    def _hovered(self, rects) -> int | None:
+        """Index of the first (rect, …) under the mouse."""
+        pos = self._mouse_pos()
+        return next((i for i, (r, *_) in enumerate(rects) if r.collidepoint(pos)), None)
 
     def _static_parts(self):
         """
@@ -1223,12 +1300,37 @@ class Viewer:
     def _draw_data_tab(self, surf):
         (gpos, graphs), _ = self._static_parts()
         surf.blit(graphs, gpos)
+
+    def _draw_hits(self, surf):
+        self._draw_data_tab(surf)   # only the hit error bar: the panel clips the rest
         self._draw_hit_ticks(surf)
 
     def _draw_key_overlay_tab(self, surf):
-        """Key presses as in the keyoverlay project."""
-        self._draw_key_overlay(surf, self.vy(TAB_CONTENT) + self.vs(10),
-                               self._timeline_top() - self.vs(8))
+        """Key presses as in the keyoverlay project, between the play so far and the latest judgements."""
+        top, bottom = self.vy(TAB_CONTENT) + self.vs(10), self._bottom_top()
+        width = len(KO_KEYS) * self.vs(KO_KEY_W) + (len(KO_KEYS) - 1) * self.vs(KO_SPACING)
+        x0 = (self.vx(COL_SPLIT) - width) // 2
+        self._panel(surf, "keys", pygame.Rect(x0 - self.vs(8), top, width + 2 * self.vs(8), bottom - top),
+                    self.game_time, lambda s: self._draw_key_overlay(s, top, bottom))
+
+        gap = self.vs(36)
+        left = pygame.Rect(self.vx(TIMELINE_X), top, max(0, x0 - gap - self.vx(TIMELINE_X)), bottom - top)
+        right_x = x0 + width + gap
+        right = pygame.Rect(right_x, top, max(0, self.vx(COL_SPLIT) - self.vs(20) - right_x), bottom - top)
+        now = self.game_time
+        judged = bisect_right(self._judges.times, now)
+        if left.w >= self.vs(200):
+            self._panel(surf, "so far", left,
+                        (judged, self._keys_per_second(), self.beatmap.bpm_at(now) if not self.portable else None,
+                         bisect_right(self._rec_times, now)), lambda s: self._draw_ko_now(s, left))
+        if right.w >= self.vs(200):
+            self._panel(surf, "judgements", right, judged, lambda s: self._draw_ko_log(s, right))
+
+    def _keys_per_second(self) -> int:
+        """Presses in the last real second."""
+        now = self.game_time
+        return (bisect_right(self._all_downs, now)
+                - bisect_right(self._all_downs, now - 1000 * self.replay.mod_rate))
 
     def _draw_key_overlay(self, surf, top: int, bottom: int):
         """
@@ -1249,11 +1351,23 @@ class Viewer:
         now, rate = self.game_time, self.replay.mod_rate
 
         # Bars go on a see-through layer so they can fade; it's blitted on once
-        layer = pygame.Surface((width + 2 * self.vs(8), hist_h), pygame.SRCALPHA)
         ox = x0 - self.vs(8)
+        size = (width + 2 * self.vs(8), hist_h)
 
         def faded(alpha, y):   # full at the key boxes, KO_GRID_FLOOR at the top
             return int(alpha * (KO_GRID_FLOOR + (1 - KO_GRID_FLOOR) * max(0, y) / hist_h))
+
+        # Lane separators in the gaps between columns, fading upward like the beat grid
+        if self._lanes_cache is None or self._lanes_cache[0] != size:
+            lanes = pygame.Surface(size, pygame.SRCALPHA)
+            seg = max(2, self.vs(6))
+            for i in range(1, n):
+                sx = x0 + i * (kw + sp) - sp // 2 - ox
+                for y in range(0, hist_h, seg):
+                    pygame.draw.line(lanes, (*TEXT_COL, faded(KO_LANE_ALPHA, y + seg)),
+                                     (sx, y), (sx, min(hist_h, y + seg) - 1), 1)
+            self._lanes_cache = (size, lanes)
+        layer = self._lanes_cache[1].copy()
 
         # Beat grid under the bars: a fat line on each beat, the following 1/4 lines
         # fainter one by one; all of it fading going up (further back in time)
@@ -1261,13 +1375,6 @@ class Viewer:
             y = int(hist_h - (now - t) * scroll)
             pygame.draw.line(layer, (*TEXT_COL, faded(KO_GRID_ALPHA[pos], y)),
                              (0, y), (layer.get_width(), y), self.vs(2) if pos == 0 else 1)
-        # Lane separators in the gaps between columns, fading upward the same way
-        seg = max(2, self.vs(6))
-        for i in range(1, len(KO_KEYS)):
-            sx = x0 + i * (kw + sp) - sp // 2 - ox
-            for y in range(0, hist_h, seg):
-                pygame.draw.line(layer, (*TEXT_COL, faded(KO_LANE_ALPHA, y + seg)),
-                                 (sx, y), (sx, min(hist_h, y + seg) - 1), 1)
         for i, (bit, label) in enumerate(KO_KEYS):
             col = DON_COL if label == "D" else KAT_COL
             cx  = x0 + i * (kw + sp) - ox
@@ -1330,15 +1437,6 @@ class Viewer:
                     pygame.draw.line(layer, (*MISS_COL, a), (mx - dx, y - arm), (mx + dx, y + arm), self.vs(3))
         surf.blit(layer, (ox, hist_top))
 
-        gap = self.vs(36)
-        left = pygame.Rect(self.vx(TIMELINE_X), top, max(0, x0 - gap - self.vx(TIMELINE_X)), bottom - top)
-        right_x = x0 + width + gap
-        right = pygame.Rect(right_x, top, max(0, self.vx(COL_SPLIT) - self.vs(20) - right_x), bottom - top)
-        if left.w >= self.vs(200):
-            self._draw_ko_now(surf, left)
-        if right.w >= self.vs(200):
-            self._draw_ko_log(surf, right)
-
     def _ko_bar(self, layer, rect, col, alpha, result, cr):
         """A hold bar: the key's colour if the press hit a note, greyed if it hit nothing, outlined for a 100."""
         radius = min(cr, rect.h // 2)
@@ -1383,8 +1481,7 @@ class Viewer:
             self._txt(surf, value, right, y, self.f_sm, col, anchor="topright")
             y += self.vs(24)
 
-        presses = bisect_right(self._all_downs, now) - bisect_right(self._all_downs, now - 1000 * rate)
-        row("Keys per second", f"{presses:.0f}")
+        row("Keys per second", f"{self._keys_per_second()}")
         if not self.portable:
             row("BPM", f"{self.beatmap.bpm_at(now) * rate:.0f}")
         timing = self._judges.timing(now)
@@ -1400,7 +1497,7 @@ class Viewer:
             y += self.vs(8)
             self._txt(surf, "Last notes", x0, y, self.f_sm, DIM_TEXT)
             y += self.vs(26)
-            i = bisect_right([r.time_ms for r in recs], now)
+            i = bisect_right(self._rec_times, now)
             r_note = self.vs(11)
             n = max(1, (right - x0) // (2 * r_note + self.vs(6)))
             for k, rec in enumerate(recs[max(0, i - n):i]):
@@ -1535,7 +1632,7 @@ class Viewer:
         rate = self.replay.mod_rate
 
         # Background
-        pygame.draw.rect(surf, (18, 20, 32), (gx, gy, gw, gh), border_radius=self.vs(4))
+        pygame.draw.rect(surf, GRAPH_BG, (gx, gy, gw, gh), border_radius=self.vs(4))
 
         # Window zones (filled rectangles); off_to_x takes song ms, the windows are real
         good_x0 = off_to_x(-good_ms * rate);  good_x1 = off_to_x(good_ms * rate)
@@ -1610,7 +1707,7 @@ class Viewer:
     def _draw_local_ur_graph(self, surf):
         gx, gy, gw, gh = self._graph_rects()[1]
 
-        pygame.draw.rect(surf, (18, 20, 32), (gx, gy, gw, gh), border_radius=self.vs(4))
+        pygame.draw.rect(surf, GRAPH_BG, (gx, gy, gw, gh), border_radius=self.vs(4))
         pygame.draw.rect(surf, LINE_COL, (gx, gy, gw, gh), 1, border_radius=self.vs(4))
 
         local_ur = self.analysis.local_ur
@@ -1657,7 +1754,7 @@ class Viewer:
     def _draw_combo_graph(self, surf):
         gx, gy, gw, gh = self._graph_rects()[2]
 
-        pygame.draw.rect(surf, (18, 20, 32), (gx, gy, gw, gh), border_radius=self.vs(4))
+        pygame.draw.rect(surf, GRAPH_BG, (gx, gy, gw, gh), border_radius=self.vs(4))
         pygame.draw.rect(surf, LINE_COL, (gx, gy, gw, gh), 1, border_radius=self.vs(4))
 
         data = self._combo_data
@@ -1699,233 +1796,17 @@ class Viewer:
                 pygame.draw.line(surf, MISS_COL,
                                  (mx, gy + self.vs(4)), (mx, gy + gh - self.vs(4)), 1)
 
-        self._txt(surf, "combo", gx + self.vs(6), gy + self.vs(4), self.f_sm, DIM_TEXT)
+        self._txt(surf, "combo", gx + self.vs(6), gy + self.vs(4), self.f_sm, DIM_TEXT, bg=GRAPH_BG)
         self._txt(surf, f"max {self.replay.max_combo}×",
-                  gx + gw - self.vs(6), gy + self.vs(4), self.f_sm, GOLD, anchor="topright")
+                  gx + gw - self.vs(6), gy + self.vs(4), self.f_sm, GOLD, anchor="topright", bg=GRAPH_BG)
 
     # ------------------------------------------------------------------
     # Pattern Analysis tab
     # ------------------------------------------------------------------
 
     def _draw_pattern_tab(self, surf):
-        """Pattern weakness (spec §8.1): this replay, then the player's known weak spots."""
-        gx    = self.vx(TIMELINE_X)
-        right = gx + self.vx(TIMELINE_W)
-        y     = self.vy(TAB_CONTENT) + self.vs(12)
-        pt    = self.patterns
-        if pt is None:
-            self._txt(surf, "No pattern data in portable mode.", gx, y, self.f_md, DIM_TEXT)
-            return
-
-        self._txt(surf, "Weak spots in this replay", gx, y, self.f_md, TEXT_COL)
-        self._txt(surf, "stream notes · non-300s compared with what your speed predicts",
-                  right, y + self.vs(4), self.f_xs, DIM_TEXT, anchor="topright")
-        y += self.vs(32)
-        if pt.findings:
-            for f in pt.findings[:PATTERN_ROWS]:
-                y = self._draw_pattern_finding(surf, f, pt, gx, y, right)
-        else:
-            pos = [c for (b, _), c in pt.stats.cells.items() if b == Breakdown.POSITION]
-            self._txt(surf, f"Nothing stands out: {sum(c.observed for c in pos)} non-300s in "
-                            f"{sum(c.n for c in pos)} stream notes, spread the way your speed predicts.",
-                      gx, y, self.f_sm, H300_COL)
-            y += self.vs(26)
-        y += self.vs(20)
-
-        self._txt(surf, "Your known weak spots", gx, y, self.f_md, TEXT_COL)
-        if pt.baseline_replays is not None:
-            self._txt(surf, f"from your {pt.baseline_replays} stored replays · with this replay's numbers",
-                      right, y + self.vs(4), self.f_xs, DIM_TEXT, anchor="topright")
-        y += self.vs(32)
-        if pt.baseline_replays is None:
-            self._txt(surf, "No stored pattern data for this player. Build it with [B] in the "
-                            "profile view, or python main.py --save-baseline <folder>.",
-                      gx, y, self.f_sm, DIM_TEXT)
-        elif not pt.known:
-            self._txt(surf, "None: no pattern stands out across your stored replays.",
-                      gx, y, self.f_sm, H300_COL)
-        else:
-            for f, cell in pt.known[:PATTERN_ROWS]:
-                col_x = self._draw_pattern_key(surf, f.breakdown, f.key, gx, y)
-                self._txt(surf, f"usually {f.cell.ratio:.1f}×", col_x, y, self.f_sm,
-                          self._ratio_col(f.cell.ratio))
-                if cell is None or cell.n == 0:
-                    here, here_col = "not in this replay", DIM_TEXT
-                else:
-                    here = f"this replay: {cell.observed} non-300 vs {cell.expected:.1f} expected in {cell.n} notes"
-                    # Coloured by this replay's own evidence: one bad note in ten isn't a pattern
-                    here_col = (MISS_COL if poisson_sf(cell.observed, cell.expected) < KNOWN_HERE_ALPHA
-                                else H300_COL if cell.observed <= cell.expected else TEXT_COL)
-                self._txt(surf, here, col_x + self.vs(130), y, self.f_sm, here_col)
-                y += self.vs(28)
-
-    def _ratio_col(self, ratio):
-        return MISS_COL if ratio >= 2 else H100_COL
-
-    def _draw_pattern_key(self, surf, breakdown, key, x, y) -> int:
-        """A breakdown key in a fixed-width column at text row y; returns the column's right edge."""
-        if breakdown == Breakdown.COLOUR:
-            r = self.vs(9)
-            draw_colour_pattern(surf, key, x + self.vs(2), y + self.f_sm.get_height() // 2, r,
-                                DON_COL, KAT_COL, TEXT_COL, DIM_TEXT)
-        else:
-            self._txt(surf, describe(breakdown, key), x, y, self.f_sm, TEXT_COL)
-        return x + self.vs(220)
-
-    def _draw_pattern_finding(self, surf, f, pt, x, y, right) -> int:
-        """One flagged key: ratio, counts, peers, and for colour patterns the lead-in hands."""
-        col_x = self._draw_pattern_key(surf, f.breakdown, f.key, x, y)
-        self._txt(surf, f"{f.cell.ratio:.1f}×", col_x, y, self.f_md, self._ratio_col(f.cell.ratio))
-        detail = f"{f.cell.observed} non-300 vs {f.cell.expected:.1f} expected  ·  {f.cell.n} notes"
-        detail += ("  ·  not compared: too few other players have data" if f.peer_ratio is None
-                   else f"  ·  other players {f.peer_ratio:.1f}×")
-        self._txt(surf, detail, col_x + self.vs(70), y + self.vs(2), self.f_sm, DIM_TEXT)
-        y += self.vs(26)
-        if f.breakdown == Breakdown.COLOUR and not f.key.startswith(START):
-            rows = hand_breakdown(pt.stats, f.key)
-            if rows:
-                text = "lead-in hands:  " + "   ".join(
-                    f"{h} {share:.0%}" + (f" {c.ratio:.1f}×" if c.ratio is not None else "")
-                    for h, share, c in rows)
-                self._txt(surf, text, col_x, y - self.vs(4), self.f_xs, DIM_TEXT)
-                y += self.vs(20)
-        return y
-
-    # ------------------------------------------------------------------
-    # BPM & Stamina tab
-    # ------------------------------------------------------------------
-
-    def _draw_bpm_stamina_tab(self, surf):
-        gx   = self.vx(TIMELINE_X)
-        avail = self.vx(TIMELINE_W)
-        y    = self.vy(TAB_CONTENT) + self.vs(10)
-
-        bpm_data, n_reps = self._bpm_acc_data
-        # ── BPM Comfortability chart ────────────────────────────────
-        # Header row — BPM in data is already effective (DT applied per-replay)
-        src_label = (f"aggregated · {n_reps} replays"
-                     if n_reps >= 2 else "this replay only")
-        self._txt(surf, "BPM Comfortability", gx, y, self.f_md, (200, 205, 230))
-        self._txt(surf, src_label,
-                  gx + avail, y + self.vs(3),
-                  self.f_sm, DIM_TEXT, anchor="topright")
-        y += self.vs(22)
-
-        chart_h = self.vs(130)
-        chart_w = avail
-
-        if not bpm_data:
-            self._txt(surf, "Not enough data", gx + avail // 2, y + chart_h // 2,
-                      self.f_md, DIM_TEXT, anchor="center")
-        else:
-            # Axes background
-            pygame.draw.rect(surf, (14, 16, 26),
-                             (gx, y, chart_w, chart_h), border_radius=self.vs(4))
-            pygame.draw.rect(surf, LINE_COL,
-                             (gx, y, chart_w, chart_h), 1, border_radius=self.vs(4))
-
-            # Horizontal guide lines at 90 / 95 / 100%
-            for pct in (90, 95, 100):
-                gy_line = y + chart_h - int(chart_h * pct / 100)
-                pygame.draw.line(surf, (35, 40, 60),
-                                 (gx, gy_line), (gx + chart_w, gy_line), 1)
-                self._txt(surf, f"{pct}%", gx - self.vs(4), gy_line,
-                          self.f_sm, (80, 85, 110), anchor="topright")
-
-            # BPM bars
-            bpms     = [d["bpm"] for d in bpm_data]
-            accs     = [d["acc"] for d in bpm_data]
-            totals   = [d["total"] for d in bpm_data]
-            min_bpm  = min(bpms)
-            max_bpm  = max(bpms)
-            bpm_span = max(max_bpm - min_bpm, 1)
-
-            # bar width: distribute evenly, capped
-            n_bars   = len(bpm_data)
-            bar_w    = max(4, min(self.vs(18), chart_w // max(1, n_bars) - 2))
-
-            for i, (bpm_eff, acc, total) in enumerate(zip(bpms, accs, totals)):
-                bx = gx + int((bpm_eff - min_bpm) / bpm_span * (chart_w - bar_w))
-                bh = max(2, int(chart_h * acc / 100))
-                bcol = (H300_COL if acc >= 95 else H100_COL if acc >= 85 else MISS_COL)
-                # bar
-                pygame.draw.rect(surf, tuple(max(0, c - 50) for c in bcol),
-                                 (bx, y + chart_h - bh, bar_w, bh),
-                                 border_radius=self.vs(2))
-                # dot at top
-                self._aa_circle(surf, bx + bar_w // 2, y + chart_h - bh,
-                                 self.vs(3), bcol)
-                # BPM label below chart
-                lbl = f"{int(bpm_eff)}"
-                self._txt(surf, lbl,
-                          bx + bar_w // 2, y + chart_h + self.vs(3),
-                          self.f_sm, DIM_TEXT, anchor="center")
-
-        y += chart_h + self.vs(28)
-
-        # ── Stamina: accuracy + UR over song sections ───────────────
-        self._txt(surf, "Stamina (accuracy & UR across map)",
-                  gx, y, self.f_md, (200, 205, 230))
-        y += self.vs(22)
-
-        stats = self.analysis.section_stats
-        stam_h = self.vs(100)
-
-        if not stats or len(stats) < 2:
-            self._txt(surf, "Not enough sections to display stamina.",
-                      gx, y, self.f_sm, DIM_TEXT)
-            return
-
-        pygame.draw.rect(surf, (14, 16, 26),
-                         (gx, y, avail, stam_h), border_radius=self.vs(4))
-        pygame.draw.rect(surf, LINE_COL,
-                         (gx, y, avail, stam_h), 1, border_radius=self.vs(4))
-
-        # Guide lines at 90 / 95 / 100% accuracy
-        for pct in (90, 95, 100):
-            gy_line = y + stam_h - int(stam_h * pct / 100)
-            pygame.draw.line(surf, (35, 40, 60),
-                             (gx, gy_line), (gx + avail, gy_line), 1)
-            self._txt(surf, f"{pct}%", gx - self.vs(4), gy_line,
-                      self.f_sm, (80, 85, 110), anchor="topright")
-
-        n      = len(stats)
-        seg_w  = avail / n
-        max_ur = max((s["ur"] for s in stats), default=1) or 1
-
-        # Accuracy filled polygon
-        acc_pts = []
-        for i, s in enumerate(stats):
-            px = int(gx + (i + 0.5) * seg_w)
-            py_pt = y + stam_h - int(stam_h * s["acc"] / 100)
-            acc_pts.append((px, py_pt))
-
-        if len(acc_pts) >= 2:
-            # filled area under curve
-            poly = [(gx, y + stam_h)] + acc_pts + [(gx + avail, y + stam_h)]
-            fill_surf = pygame.Surface((avail, stam_h), pygame.SRCALPHA)
-            adj_poly  = [(px - gx, py_pt - y) for px, py_pt in poly]
-            pygame.draw.polygon(fill_surf, (80, 200, 100, 40), adj_poly)
-            surf.blit(fill_surf, (gx, y))
-            pygame.draw.lines(surf, (80, 200, 100), False, acc_pts, 2)
-
-        # UR dots
-        for i, s in enumerate(stats):
-            px = int(gx + (i + 0.5) * seg_w)
-            ur_frac = min(1.0, s["ur"] / (max_ur * 1.1))
-            py_pt  = y + int(stam_h * ur_frac)
-            self._aa_circle(surf, px, py_pt, self.vs(3), GOLD)
-
-        # Legend
-        leg_y = y + stam_h + self.vs(4)
-        self._txt(surf, "acc ▬", gx, leg_y, self.f_sm, (80, 200, 100))
-        self._txt(surf, "UR ●",  gx + self.vs(50), leg_y, self.f_sm, GOLD)
-
-        # Section count label (time extent)
-        total_ms  = self.beatmap.total_length_ms if hasattr(self.beatmap, "total_length_ms") \
-                    else (stats[-1]["end"] if stats else 0)
-        self._txt(surf, f"{n} sections · {total_ms/1000:.0f}s",
-                  gx + avail, leg_y, self.f_sm, DIM_TEXT, anchor="topright")
+        x, top = self.vx(TIMELINE_X), self.vy(TAB_CONTENT) + self.vs(10)
+        self.pattern_tab.draw(surf, pygame.Rect(x, top, self.vx(TIMELINE_W), self._timeline_top() - self.vs(10) - top))
 
     # ------------------------------------------------------------------
     # Timeline
@@ -1980,11 +1861,11 @@ class Viewer:
                                      (px, ty + th - self.vs(10)), (px, ty + th + self.vs(4)), 1)
 
         # Time labels
-        for frac in [0, 0.25, 0.5, 0.75, 1.0]:
+        for frac, anchor in [(0, "midleft"), (0.25, "center"), (0.5, "center"), (0.75, "center"), (1.0, "midright")]:
             t  = frac * self.song_end_ms
             lx = tx + int(frac * tw)
             self._txt(surf, f"{t/1000:.0f}s", lx, ty + th + self.vs(5),
-                      self.f_sm, DIM_TEXT, anchor="center")
+                      self.f_sm, DIM_TEXT, anchor=anchor, bg=BG)
 
     def _loop_key(self):
         """L: mark the loop's start, then its end (the loop starts), then clear it."""
@@ -2013,7 +1894,7 @@ class Viewer:
             secs = lambda ms: f"{int(ms // 60000)}:{ms / 1000 % 60:04.1f}"
             text = (f"↔ loop {secs(a)}–{secs(b)}   [L] stop" if self._loop
                     else f"loop from {secs(a)}: press [L] at the end")
-            self._txt(surf, text, ax, ty - self.vs(26), self.f_xs, ACCENT)
+            self._txt(surf, text, ax, self._bottom_top(), self.f_xs, ACCENT)
         cx = max(tx, min(tx + tw, self._timeline_x(self.game_time)))
         pygame.draw.line(surf, TEXT_COL, (cx, ty - self.vs(8)), (cx, ty + th + self.vs(8)), 2)
         pygame.draw.polygon(surf, TEXT_COL, [
@@ -2086,7 +1967,7 @@ class Viewer:
 
         # Keyboard hint (right-aligned within the left column): the essentials; F1 lists them all
         p_hint = "   [P] profile" if self.profile else ""
-        hints = f"[Space] play   [←/→] seek   [L] loop   [I] issues{p_hint}   [F1] all keys"
+        hints = f"[Space] play   [←/→] seek   [L] loop   [I] issues   [D] deep{p_hint}   [F1] all keys"
         self._txt(surf, hints,
                   self.vx(COL_SPLIT) - self.vs(14), row1,
                   self.f_sm, DIM_TEXT, anchor="topright")
@@ -2133,10 +2014,6 @@ class Viewer:
         py = self.vy(PANEL_Y)
         pw = self.vx(PANEL_W)
         ph = self.vy(PANEL_H)
-
-        # Vertical divider
-        pygame.draw.line(surf, LINE_COL, (self.vx(COL_SPLIT), 0),
-                         (self.vx(COL_SPLIT), self.H), 1)
 
         # Panel background
         r = pygame.Rect(px, py, pw, ph)
@@ -2345,27 +2222,6 @@ class Viewer:
         section("Issues")
         self._draw_issue_summary(surf, x0, y, right, py + ph - self.vs(12))
 
-    def _draw_gauge(self, surf, x, y, w, h, value, lo=0.0, hi=1.0,
-                    left_label="", right_label="", marker_col=None):
-        """Horizontal filled gauge with a marker dot and optional end labels."""
-        if marker_col is None:
-            marker_col = (220, 180, 60)
-        pygame.draw.rect(surf, (22, 24, 38), (x, y, w, h), border_radius=self.vs(3))
-        pygame.draw.rect(surf, LINE_COL,     (x, y, w, h), 1, border_radius=self.vs(3))
-        frac = max(0.0, min(1.0, (value - lo) / max(hi - lo, 1e-9)))
-        fill_w = max(self.vs(2), int(w * frac))
-        t   = frac
-        col = (int(220 * (1 - t) + 80 * t), int(80 * (1 - t) + 220 * t), 60)
-        pygame.draw.rect(surf, col, (x, y, fill_w, h), border_radius=self.vs(3))
-        mx = x + int(w * frac)
-        self._aa_circle(surf, mx, y + h // 2, self.vs(3), marker_col)
-        if left_label:
-            self._txt(surf, left_label,  x + self.vs(4), y + h // 2,
-                      self.f_xs, (0, 0, 0), anchor="midleft")
-        if right_label:
-            self._txt(surf, right_label, x + w - self.vs(4), y + h // 2,
-                      self.f_xs, (0, 0, 0), anchor="midright")
-
     def _draw_section_graph(self, surf, x, y, w, h):
         """
         Accuracy per eighth of the map: bar height and colour on a scale from just
@@ -2401,7 +2257,7 @@ class Viewer:
 
     # Issue kinds: (name, icon, colour)
     ISSUE_KINDS = {
-        "miss_cluster":    ("Misses",       "●", MISS_COL),
+        "miss_cluster":    ("Miss clusters", "●", MISS_COL),
         "hundred_cluster": ("100 clusters", "○", H100_COL),
         "high_ur":         ("UR spikes",    "≈", (255, 160, 90)),
         "alt_break":       ("Alt breaks",   "×", BREAK_COL),
@@ -2424,6 +2280,12 @@ class Viewer:
         self._issue_filter = kind
         self._issue_sel = index
         self.problem_scroll = 0
+
+    def open_deep_at(self, start_ms: float):
+        """The Deep tab at the moment at (or nearest to) start_ms, once the analysis is ready."""
+        self._active_tab = DEEP_TAB
+        self._seek(max(0.0, start_ms - 1500.0))
+        self.deep.open_at = start_ms
 
     def open_issue_at(self, start_ms: float):
         """The Issues tab at the issue starting at start_ms (as the desk lists it), else just seek there."""
@@ -2560,6 +2422,22 @@ class Viewer:
         pygame.draw.rect(surf, SEP_COL, det, 1, border_radius=self.vs(8))
         if issues:
             self._draw_issue_detail(surf, issues[self._issue_sel], det)
+
+    def _draw_deep_tab(self, surf):
+        x, top = self.vx(TIMELINE_X), self.vy(TAB_CONTENT) + self.vs(10)
+        self.deep.draw(surf, pygame.Rect(x, top, self.vx(TIMELINE_W), self._timeline_top() - self.vs(10) - top))
+
+    def _part_action(self, key: str, part):
+        """Jump to a part of the replay (an issue or a deep analysis moment), play it, loop it or make a practice diff."""
+        if key == "practice":
+            self.on_practice_diff(part)
+            return
+        self._seek(max(0.0, part.start_ms - 1500.0))
+        if key == "loop":
+            self._loop, self._loop_mark = (max(0.0, part.start_ms - 1500.0), part.end_ms + 1000.0), None
+        if key in ("play", "loop") and not self.playing:
+            self.playing = True
+            self._start_audio()
 
     def _fit(self, text, width, font):
         if font.size(text)[0] <= width:
@@ -2773,6 +2651,10 @@ class Viewer:
             over_list = any(r.collidepoint(self._mouse_pos()) for r, _ in self._issue_list_rects)
             if self._active_tab == ISSUES_TAB and over_list:
                 self.problem_scroll = max(0, self.problem_scroll - round(notches))
+            elif self._active_tab == DEEP_TAB and self.deep.wheel(self._mouse_pos(), notches):
+                pass
+            elif self._active_tab == PATTERN_TAB and self.pattern_tab.wheel(self._mouse_pos(), notches):
+                pass
             else:
                 self._wheel(notches)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -2790,11 +2672,15 @@ class Viewer:
     def frame(self, dt_real: float):
         """Advance the clock and draw one frame (no display flip)."""
         self._sync_size()
+        self._take_song()
+        if self._deep_result:
+            self.deep.show(self._deep_result.pop())
         self._advance(dt_real)
         self._draw_all()
 
     def close(self):
         """Stop the audio threads; call when leaving the viewer."""
+        self._take_song(wait=True)
         if self._scheduler is not None:
             self._scheduler.close()
         if self._song is not None:
@@ -2816,6 +2702,7 @@ class Viewer:
             self.W, self.H = size
             self._build_fonts()
             self.skin.invalidate_scaled()
+            self.invalidate()
 
     def _mouse_down(self, pos) -> bool:
         mx, my = pos
@@ -2853,17 +2740,12 @@ class Viewer:
                     return True
             for key, rect in self._issue_btns.items():
                 if rect.collidepoint(mx, my):
-                    self._select_issue(self._issue_sel)
-                    if key == "practice":
-                        self.on_practice_diff(self._issue_list()[self._issue_sel])
-                        return True
-                    if key == "loop":
-                        p = self._issue_list()[self._issue_sel]
-                        self._loop, self._loop_mark = (max(0.0, p.start_ms - 1500.0), p.end_ms + 1000.0), None
-                    if key in ("play", "loop") and not self.playing:
-                        self.playing = True
-                        self._start_audio()
+                    self._part_action(key, self._issue_list()[self._issue_sel])
                     return True
+        if self._active_tab == DEEP_TAB and self.deep.click(pos):
+            return True
+        if self._active_tab == PATTERN_TAB and self.pattern_tab.click(pos):
+            return True
 
         tx = self.vx(TIMELINE_X)
         ty = self._timeline_y()
@@ -2938,6 +2820,16 @@ class Viewer:
             self._select_issue(self._issue_sel + (1 if event.key == pygame.K_DOWN else -1), seek=False)
         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self._active_tab == ISSUES_TAB:
             self._select_issue(self._issue_sel)
+        elif event.key == pygame.K_d:
+            self._active_tab = DEEP_TAB
+        elif event.key in (pygame.K_UP, pygame.K_DOWN) and self._active_tab == DEEP_TAB:
+            self.deep.select(self.deep.selected + (1 if event.key == pygame.K_DOWN else -1))
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self._active_tab == DEEP_TAB:
+            self.deep.jump()
+        elif event.key in (pygame.K_UP, pygame.K_DOWN) and self._active_tab == PATTERN_TAB:
+            self.pattern_tab.move(1 if event.key == pygame.K_DOWN else -1)
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self._active_tab == PATTERN_TAB:
+            self.pattern_tab.go()
         elif event.key == pygame.K_HOME:
             self._seek(0.0)
         elif event.key == pygame.K_END:
@@ -2946,10 +2838,16 @@ class Viewer:
 
     def _draw_all(self):
         surf = self.screen
-        surf.fill(BG)
-        self._draw_gameplay(surf)
+        self.dirty = []
+        left = self.vx(PANEL_X)
+        self._panel(surf, "lane", pygame.Rect(0, 0, left, self.vy(ROW_SPLIT)),
+                    (self.game_time, self.current_keys, self.speed_idx, self._scroll_speed, len(self.flashes),
+                     self.music_missing), self._draw_gameplay)
         self._draw_data(surf)
-        self._draw_stats_panel(surf)
+        section = next((i for i, st in enumerate(self.analysis.section_stats or ())
+                        if st["start"] <= self.game_time < st["end"]), None)
+        self._panel(surf, "stats", pygame.Rect(left, 0, self.W - left, self.H),
+                    (section, id(self._issues), self._hovered(self._issue_rects)), self._draw_stats_panel)
 
     def _render(self):
         self._draw_all()

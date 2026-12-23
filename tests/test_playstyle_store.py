@@ -1,5 +1,6 @@
 """Tests for stored playstyle profiles (§5.2) — serialisation and save/load."""
 import dataclasses
+import json
 
 import profile as store
 from analyzer import analyze
@@ -113,5 +114,23 @@ def test_history_keeps_the_profile_per_half_year(fixture_replay, fixture_beatmap
     stored, _ = store.save_playstyle_from("P", items, dates=dates)
     assert [(h.period, h.replays) for h in stored.history] == [("2024 H1", 12), ("2024 H2", 12)]   # 2025: 1, left out
     assert stored.history[0].profile.gap_alt_rate == stored.profile.gap_alt_rate
-    assert store.load_playstyles()["P"].history == stored.history
+    loaded = store.load_playstyles()["P"]          # everything but the hands of each half-year's patterns is kept
+    assert loaded.history == tuple(
+        dataclasses.replace(h, patterns=dataclasses.replace(h.patterns, hands={})) for h in stored.history)
+    assert stored.history[0].mistakes.replays == 12
     assert store.period_of("2023-07-15") == "2023 H2" and store.period_of("unknown") is None
+
+
+def test_data_stored_before_the_deep_analysis_still_loads(tmp_path, monkeypatch, fixture_replay, fixture_beatmap):
+    monkeypatch.setattr(store, "PLAYSTYLE_DIR", tmp_path)
+    recs = read_patterns(fixture_replay, fixture_beatmap)
+    items = [(f"r{i}", lambda: (recs, 1.0)) for i in range(12)]
+    _, path = store.save_playstyle_from("P", items, dates={m: "2024-03-01" for m, _ in items})
+    old = json.loads(path.read_text())
+    for d in (old, *old["history"]):
+        for key in ("hands", "mistakes", "places"):
+            d.pop(key, None)
+    path.write_text(json.dumps(old, indent=2))     # another size: it's read again
+    loaded = store.load_playstyles()["P"]
+    assert loaded.hands is loaded.mistakes is None and loaded.places == ()
+    assert loaded.history[0].hands is loaded.history[0].mistakes is None

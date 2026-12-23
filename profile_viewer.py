@@ -9,16 +9,18 @@ import statistics
 import pygame
 import pygame.gfxdraw
 
-from ui_common import sysfont as _sysfont_base, FONT_PREF as _FONT_PREF, draw_colour_pattern
+from ui_common import sysfont as _sysfont_base, FONT_PREF as _FONT_PREF
 from classifier import label as playstyle_label, CEILING_MIN_PAIRS_PLAYER
 from problems import (compare_to_peers, find_weak_zones, window_non300_rate,
                       MIN_PEERS, WEAK_FIRST_MS, WEAK_LAST_MS, WEAK_STEP_MS, WEAK_WINDOW_MS)
 from profile import ProfileManager, buildable_md5s, playstyle_for
-from pattern_stats import (Breakdown, describe, find_pattern_weakness, hand_breakdown,
-                           POSITION_CAP, PATTERN_PEER_MIN_EXPECTED, START)
+from profile_deep import ProfileDeep
+from profile_patterns import ProfilePatterns
+from pattern_stats import TREND_MIN_EXPECTED, find_pattern_weakness
+from pattern_view import draw_key
 
 
-def _sysfont(size: int, bold: bool = False) -> pygame.font.Font:
+def _sysfont(size: int, bold: bool = False):
     return _sysfont_base(_FONT_PREF, size, bold=bold)
 
 BASE_W, BASE_H = 1920, 1080
@@ -40,11 +42,14 @@ DON_BIG   = (255,  90,  90)
 KAT_BIG   = ( 50, 200, 255)
 
 TAB_H     = 36
-_TABS     = ["Overview", "Patterns", "Playstyle", "Progress", "Search"]
-PROGRESS_TAB = 3
-SEARCH_TAB = 4
+_TABS     = ["Overview", "Patterns", "Playstyle", "Deep", "Progress", "Search"]
+PATTERNS_TAB = 1
+DEEP_TAB = 3
+PROGRESS_TAB = 4
+SEARCH_TAB = 5
+_STORED_TABS = (1, 2, DEEP_TAB, PROGRESS_TAB)   # show the stored playstyle data, with its rebuild button
 PROGRESS_PERIODS = 12   # half-years shown on the Progress tab, the latest ones
-PATTERN_ROWS = 8   # weak spots listed on the Patterns tab
+PATTERN_ROWS = 8   # weak spots shown over time on the Progress tab
 
 
 MOD_WORDS = {"nm", "ez", "nf", "ht", "hr", "sd", "pf", "dt", "nc", "hd", "fl", "rx", "so"}
@@ -257,6 +262,7 @@ class ProfileViewer:
         self._tab_rects   = []
         self._running     = True
         self._result      = None
+        self._result_at: float | None = None   # open it at this moment, in its Deep tab
         self.window_closed = False   # the window was closed: exit, don't go back to a replay
         self.on_rebuild = None       # set by an app to run [B] rebuilds itself
         self.on_remove = None        # set by an app: Delete on a replay row asks to remove it
@@ -270,6 +276,8 @@ class ProfileViewer:
 
         pm = ProfileManager()
         self._bpm_data    = pm.aggregated_bpm_acc(profile, min_total=5)
+        self._deep        = ProfileDeep(self)
+        self._patterns    = ProfilePatterns(self)
         self._load_playstyle()
         self._files_ok: dict = {}   # replay → its files exist
         self._replays     = sorted(profile.get("replays", []),
@@ -282,9 +290,12 @@ class ProfileViewer:
         self._summary = (f"{dates[0][:4]}–{dates[-1][:4]}" if dates else "",
                          *(recent_median(self._replays, key, n) for key in ("accuracy", "ur")
                            for n in (RECENT_REPLAYS, len(self._replays))))
+        self._date_span   = f"{dates[0]} – {dates[-1]}" if len(dates) >= 2 else "".join(dates)
         self._mods        = mods_summary(self._replays)
         self._extremes    = comfort_extremes(self._bpm_data, 4, self._comfort_min_total())
         self._mouse       = (-1, -1)
+        self._hot: list[pygame.Rect] = []   # what reacts to the mouse in the page drawn
+        self.hover_changed = False          # a mouse move since then changes how it looks
         self._overview_links: list = []   # (rect, replay) of the Overview's recent replays
         self._row_h       = None
         # The replay list lives on the Search tab: every replay, or the ones matching the query
@@ -351,6 +362,10 @@ class ProfileViewer:
         elif event.type == pygame.MOUSEWHEEL:
             if self._active_tab == SEARCH_TAB:
                 self._scroll = max(0, self._scroll - event.y * 2)
+            elif self._active_tab == DEEP_TAB:
+                self._deep.wheel(self._mouse, event.y)
+            elif self._active_tab == PATTERNS_TAB:
+                self._patterns.wheel(self._mouse, event.y)
 
     def frame(self, dt_real: float = 0.0):
         """Draw one frame (no display flip)."""
@@ -376,6 +391,8 @@ class ProfileViewer:
         self._peers  = {name: e.profile for name, e in peers.items()}
         self._pattern_peers = {name: e.patterns for name, e in peers.items()
                                if e.patterns is not None}
+        self._deep.load(own, peers)
+        self._patterns.load(own, peers)
         if own is not None:
             self._findings = (find_weak_zones(own.profile, self._peers)
                               + compare_to_peers(own.profile, self._peers))
@@ -488,6 +505,12 @@ class ProfileViewer:
                 self._select(len(self._rows) - 1)
             else:
                 self._select(max(0, self._hovered) + step[event.key] if self._hovered >= 0 else 0)
+        elif event.key in (pygame.K_UP, pygame.K_DOWN) and self._active_tab == DEEP_TAB:
+            self._deep.select(self._deep.selected + (-1 if event.key == pygame.K_UP else 1))
+        elif event.key in (pygame.K_UP, pygame.K_DOWN) and self._active_tab == PATTERNS_TAB:
+            self._patterns.move(-1 if event.key == pygame.K_UP else 1)
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self._active_tab == DEEP_TAB:
+            self._deep.open(self._deep.selected)
         elif event.key in (pygame.K_UP, pygame.K_DOWN):
             self._scroll = max(0, self._scroll + (-3 if event.key == pygame.K_UP else 3))
         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -502,21 +525,28 @@ class ProfileViewer:
             self._active_tab = (self._active_tab + 1) % len(_TABS)
             self._scroll = 0
             self._search_active = self._active_tab == SEARCH_TAB
-        elif event.key == pygame.K_b and self._active_tab in (1, 2, PROGRESS_TAB) and self.on_rebuild is not None:
+        elif event.key == pygame.K_b and self._active_tab in _STORED_TABS and self.on_rebuild is not None:
             self.on_rebuild()          # the app runs it in the background
 
     def _handle_mouse_move(self, pos):
         """Hover over the replay list (Search tab) and the Overview's charts."""
+        before = self._hovered, [r.collidepoint(self._mouse) for r in self._hot]
         self._mouse = pos
         self._hovered = -1
         if self._over_list(pos) and self._row_h:
             idx = (pos[1] - self._list_area.y) // self._row_h + self._scroll
             self._hovered = idx if 0 <= idx < len(self._rows) else -1
+        self.hover_changed |= before != (self._hovered, [r.collidepoint(pos) for r in self._hot])
+
+    def _under_mouse(self, rect) -> bool:
+        """Is the mouse over rect? Kept in _hot, so a move that changes no answer needs no redraw."""
+        self._hot.append(rect)
+        return rect.collidepoint(self._mouse)
 
     def _handle_click(self, pos, button):
         if button == 1:
             if (self._rebuild_rect is not None and self._rebuild_rect.collidepoint(pos)
-                    and self._active_tab in (1, 2, PROGRESS_TAB)):
+                    and self._active_tab in _STORED_TABS):
                 self.on_rebuild()
                 return
             if self._active_tab == SEARCH_TAB:
@@ -553,6 +583,10 @@ class ProfileViewer:
                     if rect.collidepoint(pos):
                         self._open_replay(rec)
                         return
+            if self._active_tab == DEEP_TAB and self._deep.click(pos):
+                return
+            if self._active_tab == PATTERNS_TAB and self._patterns.click(pos):
+                return
             if 0 <= self._hovered < len(self._rows):
                 self._activate_row(self._hovered)
 
@@ -565,10 +599,10 @@ class ProfileViewer:
         self._expanded ^= {row.key}
         self._rows = list_rows(self._shown, self._expanded)
 
-    def _open_replay(self, rec):
+    def _open_replay(self, rec, at_ms: float | None = None):
         osr, osu = rec.get("osr_path"), rec.get("osu_path")
         if osr and osu and Path(osr).exists() and Path(osu).exists():
-            self._result  = rec
+            self._result, self._result_at = rec, at_ms
             self._running = False
 
     # ------------------------------------------------------------------
@@ -578,6 +612,7 @@ class ProfileViewer:
     def _draw(self, surf):
         w, h = surf.get_size()
         surf.fill(BG)
+        self._hot, self.hover_changed = [], False
         self._sort_rects = []
 
         hdr_h = self.vs(56)
@@ -587,12 +622,10 @@ class ProfileViewer:
 
         name   = self.profile.get("display_name", "Unknown")
         n_reps = len(self._replays)
-        dates  = [r.get("date","") for r in self._replays if r.get("date")]
-        drange = f"{min(dates)} – {max(dates)}" if len(dates) >= 2 else (dates[0] if dates else "")
 
         self._txt(surf, name,
                   self.vs(22), hdr_h // 2, self.f_lg, TEXT_COL, anchor="midleft")
-        badge = f"{n_reps} replay{'s' if n_reps != 1 else ''}  ·  {drange}"
+        badge = f"{n_reps} replay{'s' if n_reps != 1 else ''}  ·  {self._date_span}"
         self._txt(surf, badge,
                   self.vs(22) + self.f_lg.size(name)[0] + self.vs(14),
                   hdr_h // 2, self.f_sm, DIM_TEXT, anchor="midleft")
@@ -624,9 +657,11 @@ class ProfileViewer:
         if self._active_tab == 0:
             self._draw_overview(surf, pad, top_y, w - pad * 2, h - top_y)
         elif self._active_tab == 1:
-            self._draw_patterns(surf, pad, top_y, w - pad * 2, h - top_y)
+            self._patterns.draw(surf, pad, top_y, w - pad * 2, h - top_y)
         elif self._active_tab == 2:
             self._draw_playstyle(surf, pad, top_y, w - pad * 2, h - top_y)
+        elif self._active_tab == DEEP_TAB:
+            self._deep.draw(surf, pad, top_y, w - pad * 2, h - top_y)
         elif self._active_tab == PROGRESS_TAB:
             self._draw_progress(surf, pad, top_y, w - pad * 2, h - top_y)
         else:
@@ -647,11 +682,11 @@ class ProfileViewer:
                       anchor="topright")
         return rect.y + self.vs(32 if title or note else 12)
 
-    def _draw_build_status(self, surf, card):
-        """Top right of a card: whether the stored data is up to date; a rebuild button when it isn't."""
+    def _draw_build_status(self, surf, card, missing: bool = False):
+        """Top right of a card: whether the stored data is up to date; a rebuild button when it isn't (or lacks what the tab shows)."""
         self._rebuild_rect = None
         new, gone = self._stale
-        if self._stored is not None and not new and not gone:
+        if self._stored is not None and not new and not gone and not missing:
             self._txt(surf, f"up to date  ·  built {self._stored.built}", card.right - self.vs(14),
                       card.y + self.vs(10), self.f_xs, DIM_TEXT, anchor="topright")
             return
@@ -659,11 +694,11 @@ class ProfileViewer:
             text = "Build playstyle data  [B]"
         else:
             changes = ([f"{new:,} new"] if new else []) + ([f"{gone:,} removed"] if gone else [])
-            text = f"{' · '.join(changes)} since it was built  ·  Rebuild  [B]"
+            text = f"{' · '.join(changes)} since it was built  ·  Rebuild  [B]" if changes else "Rebuild  [B]"
         img = self.f_sm.render(text, True, (14, 16, 24))
         r = pygame.Rect(0, 0, img.get_width() + self.vs(24), img.get_height() + self.vs(10))
         r.topright = (card.right - self.vs(12), card.y + self.vs(8))
-        hover = r.collidepoint(self._mouse)
+        hover = self._under_mouse(r)
         pygame.draw.rect(surf, (255, 220, 110) if hover else GOLD, r, border_radius=r.h // 2)
         surf.blit(img, img.get_rect(center=r.center))
         if self.on_rebuild is not None:
@@ -779,7 +814,6 @@ class ProfileViewer:
         bar_w = max(3, int(slot * 0.7))
         label_every = max(1, math.ceil(self.f_xs.size("000")[0] * 1.6 / slot))
         hover = None
-        mx, my = self._mouse
         for d in self._bpm_data:
             i = round((d["bpm"] - b0) / 10)
             bx = x + int(i * slot + (slot - bar_w) / 2)
@@ -788,7 +822,7 @@ class ProfileViewer:
             if d["total"] < min_total:
                 col = tuple(int(c * 0.35 + 22 * 0.65) for c in col)
             hit = pygame.Rect(bx - 1, y, bar_w + 2, h)
-            if hit.collidepoint(mx, my):
+            if self._under_mouse(hit):
                 hover = (d, bx + bar_w // 2, top)
                 col = tuple(min(255, c + 40) for c in col)
             pygame.draw.rect(surf, col, (bx, top, bar_w, y + h - top),
@@ -860,9 +894,11 @@ class ProfileViewer:
                 self._aa_circle(surf, *p, self.vs(3), col)
         self._aa_circle(surf, *pts[-1], self.vs(4), col)
 
-        mx, my = self._mouse
-        if x - self.vs(4) <= mx <= x + w + self.vs(4) and y <= my <= y + h:
-            i = min(range(len(pts)), key=lambda k: abs(pts[k][0] - mx))
+        # The month nearest to the mouse: each reacts from halfway to its neighbours
+        ends = [x - self.vs(4), *((a[0] + b[0]) // 2 + 1 for a, b in zip(pts, pts[1:])), x + w + self.vs(4) + 1]
+        over = [self._under_mouse(pygame.Rect(a, y, b - a, h + 1)) for a, b in zip(ends, ends[1:])]
+        if any(over):
+            i = over.index(True)
             m, v, n = months[i]
             pygame.draw.line(surf, LINE_COL, (pts[i][0], y), (pts[i][0], y + h), 1)
             self._aa_circle(surf, *pts[i], self.vs(5), GOLD)
@@ -872,14 +908,13 @@ class ProfileViewer:
         y = self._card(surf, rect, "Recent replays", "click to open")
         row_h = self.vs(26)
         x0, x1 = rect.x + self.vs(14), rect.right - self.vs(14)
-        mx, my = self._mouse
         off = self._stored.off_style if self._stored is not None else frozenset()
         for rec in self._replays:
             if y + row_h > rect.bottom - self.vs(8):
                 break
             row = pygame.Rect(rect.x + self.vs(6), y, rect.w - self.vs(12), row_h)
             has_file = self._has_files(rec)
-            if has_file and row.collidepoint(mx, my):
+            if has_file and self._under_mouse(row):
                 pygame.draw.rect(surf, (30, 36, 58), row, border_radius=self.vs(4))
             if has_file:
                 self._overview_links.append((row, rec))
@@ -940,117 +975,6 @@ class ProfileViewer:
     # ------------------------------------------------------------------
     # Patterns tab
     # ------------------------------------------------------------------
-
-    def _draw_patterns(self, surf, x, y, avail_w, avail_h):
-        """Patterns tab — pattern weakness (spec §8.1) from the stored playstyle profile."""
-        gap = self.vs(14)
-        bottom = y + avail_h - self.vs(12)
-        head = pygame.Rect(x, y, avail_w, self.vs(74))
-        cy = self._card(surf, head, "Pattern weakness")
-        self._draw_build_status(surf, head)
-        x0 = head.x + self.vs(14)
-        stats = self._stored.patterns if self._stored else None
-        if stats is None:
-            self._txt(surf, "No pattern data yet: build it from this profile's replays (top right, or B).",
-                      x0, cy, self.f_sm, TEXT_COL)
-            return
-        self._txt(surf, "Which note patterns cost you more 300s than their speed explains.  "
-                        "2.0× = twice the non-300s your accuracy at that speed predicts; 1× = as expected.",
-                  x0, cy - self.vs(2), self.f_sm, TEXT_COL)
-        self._txt(surf, f"from {self._stored.profile.replay_count:,} replays  ·  stream notes only  ·  "
-                        f"compared with {len(self._pattern_peers)} other players",
-                  x0, head.bottom - self.vs(10), self.f_xs, DIM_TEXT, anchor="bottomleft")
-        y = head.bottom + gap
-
-        # ── Weak spots (left) ────────────────────────────────────────
-        left_w = int(avail_w * 0.56)
-        items = []
-        for f in self._pattern_findings[:PATTERN_ROWS]:
-            breakdown = (hand_breakdown(stats, f.key)
-                         if f.breakdown == Breakdown.COLOUR and not f.key.startswith(START) else [])
-            items.append((f, breakdown, self.vs(36) + (self.vs(20) if breakdown else 0)))
-        content_h = sum(need for _, _, need in items) if items else self.vs(30)
-        card = pygame.Rect(x, y, left_w, min(bottom - y, self.vs(44) + content_h))
-        cy = self._card(surf, card, "Weak spots", "the last note of each pattern is the one judged")
-        x0 = card.x + self.vs(14)
-        col_x = x0 + self.vs(200)
-        if not self._pattern_findings:
-            self._txt(surf, "None: no pattern stands out beyond what your speed and other "
-                            "players predict.", x0, cy, self.f_sm, H300_COL)
-        for f, breakdown, need in items:
-            if cy + need > card.bottom:
-                break
-            if f.breakdown == Breakdown.COLOUR:
-                draw_colour_pattern(surf, f.key, x0 + self.vs(2), cy + self.f_md.get_height() // 2,
-                                    self.vs(10), DON_COL, KAT_COL, TEXT_COL, DIM_TEXT)
-            else:
-                self._txt(surf, describe(f.breakdown, f.key), x0, cy, self.f_sm, TEXT_COL)
-            self._txt(surf, f"{f.cell.ratio:.1f}×", col_x, cy - self.vs(2), self.f_lg,
-                      MISS_COL if f.cell.ratio >= 2 else H100_COL)
-            detail = f"{f.cell.observed:,} non-300 vs {f.cell.expected:,.0f} expected in {f.cell.n:,} notes"
-            self._txt(surf, detail, col_x + self.vs(70), cy, self.f_sm, TEXT_COL)
-            peer = ("other players: too few with data" if f.peer_ratio is None
-                    else f"other players {f.peer_ratio:.1f}×")
-            self._txt(surf, peer, card.right - self.vs(14), cy, self.f_sm, DIM_TEXT, anchor="topright")
-            cy += self.vs(28)
-            if breakdown:
-                bx = col_x + self.vs(70)
-                self._txt(surf, "by hands:", bx, cy, self.f_xs, DIM_TEXT)
-                bx += self.vs(70)
-                for h, share, c in breakdown:
-                    ratio = f"{c.ratio:.1f}×" if c.ratio is not None else "–"
-                    rc = (MISS_COL if c.ratio and c.ratio >= 2
-                          else H100_COL if c.ratio and c.ratio > 1.25 else TEXT_COL)
-                    r1 = self._txt(surf, f"{h} {share:.0%}", bx, cy, self.f_xs, DIM_TEXT)
-                    r2 = self._txt(surf, ratio, r1.right + self.vs(6), cy, self.f_xs, rc)
-                    bx = r2.right + self.vs(22)
-                cy += self.vs(20)
-            cy += self.vs(8)
-
-        # ── Position in stream / speed change (right) ────────────────
-        rx, rw = x + left_w + gap, avail_w - left_w - gap
-        positions = [str(p) for p in range(POSITION_CAP)] + [f"{POSITION_CAP}+"]
-        pos_h = self.vs(40) + self.vs(28) * len(positions) + self.vs(10)
-        card = pygame.Rect(rx, y, rw, pos_h)
-        cy = self._card(surf, card, "Position in stream", "× vs speed prediction")
-        self._draw_ratio_rows(surf, card.x + self.vs(14), cy, card.w - self.vs(28), None,
-                              Breakdown.POSITION, positions, stats)
-        card = pygame.Rect(rx, card.bottom + gap, rw, self.vs(40) + self.vs(28) * 3 + self.vs(34))
-        cy = self._card(surf, card, "Speed change inside a stream", "× vs speed prediction")
-        cy = self._draw_ratio_rows(surf, card.x + self.vs(14), cy, card.w - self.vs(28), None,
-                                   Breakdown.CHANGE, ["even", "faster", "slower"], stats)
-        self._txt(surf, "dot = you  ·  band = other players' range  ·  tick = their median  ·  "
-                        "white line = 1× (as speed predicts)  ·  red = flagged",
-                  card.x + self.vs(14), card.bottom - self.vs(10), self.f_xs, DIM_TEXT, anchor="bottomleft")
-
-    def _draw_ratio_rows(self, surf, x, y, w, title, breakdown, keys, stats) -> int:
-        """Ratio to speed-expected per key, on peer range bars. Returns the y below the rows."""
-        if title:
-            self._txt(surf, title, x, y, self.f_sm, (200, 205, 230))
-            y += self.vs(26)
-        flagged = {f.key for f in self._pattern_findings if f.breakdown == breakdown}
-        mine = {k: c.ratio for k in keys if (c := stats.cells.get((breakdown, k))) is not None}
-        others = {k: [c.ratio for p in self._pattern_peers.values()
-                      if (c := p.cells.get((breakdown, k))) is not None
-                      and c.expected >= PATTERN_PEER_MIN_EXPECTED]
-                  for k in keys}
-        hi = max(3.0, math.ceil(max([v for v in mine.values() if v is not None]
-                                    + [v for vs in others.values() for v in vs], default=0)))
-        label_w, val_w = self.vs(150), self.vs(60)
-        bar_x, bar_w = x + label_w + val_w, w - label_w - val_w
-        one_x = bar_x + int(bar_w / hi)
-        for k in keys:
-            label = describe(breakdown, k)
-            label = label.replace(" of a stream", "") if breakdown == Breakdown.POSITION else label
-            r = mine.get(k)
-            self._txt(surf, label, x, y + self.vs(2), self.f_sm, DIM_TEXT)
-            self._txt(surf, "–" if r is None else f"{r:.1f}×", bar_x - self.vs(10), y + self.vs(2),
-                      self.f_sm, MISS_COL if k in flagged else TEXT_COL, anchor="topright")
-            self._draw_range_bar(surf, bar_x, y + self.vs(4), bar_w, self.vs(16),
-                                 r, others[k], 0.0, hi, k in flagged)
-            pygame.draw.line(surf, TEXT_COL, (one_x, y + self.vs(2)), (one_x, y + self.vs(21)), 1)
-            y += self.vs(28)
-        return y
 
     def _draw_search_box(self, surf, rect):
         self._search_rect = rect
@@ -1335,16 +1259,11 @@ class ProfileViewer:
             if cy + row_h > card.bottom:
                 break
             mid = cy + row_h // 2
-            if f.breakdown == Breakdown.COLOUR:
-                draw_colour_pattern(surf, f.key, card.x + self.vs(16), mid, self.vs(9), DON_COL, KAT_COL, TEXT_COL,
-                                    DIM_TEXT)
-            else:
-                self._txt(surf, describe(f.breakdown, f.key), card.x + self.vs(14), mid, self.f_sm, TEXT_COL,
-                          anchor="midleft")
+            draw_key(self, surf, f.breakdown, f.key, card.x + self.vs(14), mid, self.vs(9), self.f_sm)
             ratios = []
             for h in history:
                 c = h.patterns.cells.get((f.breakdown, f.key))
-                ratios.append(c.ratio if c is not None and c.expected >= 1 else None)
+                ratios.append(c.ratio if c is not None and c.expected >= TREND_MIN_EXPECTED else None)
             self._progress_row(surf, ratios, "{:.1f}×", cols_x, col_w, cy, row_h,
                                colour=lambda r: MISS_COL if r >= 2 else H100_COL if r > 1.25 else H300_COL)
             cy += row_h
@@ -1355,7 +1274,7 @@ class ProfileViewer:
         if not known:
             return
         lo, hi = min(known), max(known)
-        top, bottom = y + self.vs(18), y + h - self.vs(6)
+        top, bottom = y + max(self.vs(18), self.f_xs.get_height() + self.vs(6)), y + h - self.vs(6)
 
         def py(v):
             return bottom - int((v - lo) / (hi - lo) * (bottom - top)) if hi > lo else (top + bottom) // 2
@@ -1543,7 +1462,7 @@ class ProfileViewer:
         if self.on_compare is not None:
             img = self.f_xs.render("compare", True, ACCENT)
             link = img.get_rect(midright=(c["style"] - self.vs(130), cy)).inflate(self.vs(16), self.vs(8))
-            pygame.draw.rect(surf, (30, 40, 64) if link.collidepoint(self._mouse) else PANEL_BG, link,
+            pygame.draw.rect(surf, (30, 40, 64) if self._under_mouse(link) else PANEL_BG, link,
                              border_radius=link.h // 2)
             pygame.draw.rect(surf, ACCENT, link, 1, border_radius=link.h // 2)
             surf.blit(img, img.get_rect(center=link.center))

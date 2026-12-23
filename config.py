@@ -1,6 +1,8 @@
 """Simple key=value config file stored next to the application."""
 from pathlib import Path
 
+import profile
+
 _CONFIG_PATH = Path(__file__).parent / "config.txt"
 
 _DEFAULTS = {
@@ -42,14 +44,13 @@ def _parse(path: Path) -> dict:
 def _profile_lines() -> list[str]:
     """Return comment lines listing current profiles."""
     try:
-        from profile import ProfileManager, PROFILE_DIR
         lines = [
             "# ── Profiles " + "─" * 54,
-            f"# Stored at: {PROFILE_DIR}",
+            f"# Stored at: {profile.PROFILE_DIR}",
             "# To delete:  python3 main.py --delete-profile \"PlayerName\"",
             "#",
         ]
-        profiles = ProfileManager().list_profiles()
+        profiles = profile.ProfileManager().list_profiles()
         if profiles:
             for p in sorted(profiles, key=lambda x: x["display_name"].lower()):
                 n = p["replay_count"]

@@ -45,7 +45,7 @@ def test_issues_can_be_practised_unless_they_are_about_the_whole_replay(folders,
         ProblemSection(0, 90000, "off_style", "Played like Roll", 0.5)], []))
     code, out = _run(capsys, "issues", FIXTURES / "replay.osr")
     assert [(i["label"], i["whole"], i["practice"]) for i in out["issues"]] == [
-        ("Misses", False, True), ("Off-style", True, False)]
+        ("Miss clusters", False, True), ("Off-style", True, False)]
 
 
 def test_practice_packs_the_diff_for_osu_to_import(folders, capsys):

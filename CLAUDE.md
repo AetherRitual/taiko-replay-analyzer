@@ -20,7 +20,7 @@ The fundamentals are done; the tool is now tailored to the author's own practice
 
 1. **Practice diffs** (`docs/practice-diffs.md`): one button turns a problem part (±15 s of context) into a new difficulty in the map's folder. Done in v1.
 2. **Workspace 15 desk** (v1 done 2026-12-04): the app lives on Hyprland workspace 15 (Super+AltGr+5), like the author's Quickshell desks on 9 and 11–14 (`~/.config/quickshell/dashboard`, `widgets/Desk.qml`). A desk shows the analysis from a JSON CLI in this repo, and the pygame viewer opens on workspace 15 over it to watch replays.
-3. **Why it went wrong:** classify problem parts by likely cause (misread, stamina, physical/speed). Needs a spec section first, written with the author.
+3. **Why it went wrong** (`docs/deep-analysis.md`, v1 done 2026-12-18): the viewer's Deep tab explains each mistake by likely cause, with advice, and compares the two hands; the profile's Deep tab adds it up over all plays and lists the places they keep missing. The author's main question is whether their other hand is weaker.
 4. **Problem/pattern profile → map scan:** find a player's likely problem parts in a map they haven't played, and make practice diffs from them.
 
 Still true:
@@ -35,12 +35,21 @@ main.py              # CLI tools; with no tool option starts the app
 app.py               # the app: window, top bar menus, dialogs, background jobs, start page
 compare_view.py      # two plays of one map side by side
 osr_parser.py        # .osr binary parser (correct, leave alone)
+osr_header.py        # .osr header only (fast); separate because osr_parser.py's source keys the summary cache
 osu_parser.py        # .osu beatmap parser + hit windows (spec §2.1)
 analyzer.py          # hit judging (spec §2.1); old playstyle/problem analysis (BEING REPLACED)
 pattern_reader.py    # pattern layer — spec §3 (new)
 classifier.py        # classification layer — spec §4 (new)
 problems.py          # problem detection — spec §5 (new)
 pattern_stats.py     # pattern weakness — spec §8.1 (new)
+presses.py           # which key press was meant for which note — docs/deep-analysis.md §2
+hands.py             # left hand vs right hand — docs/deep-analysis.md §5
+explain.py           # deep analysis: causes of mistakes, in words — docs/deep-analysis.md
+deep_view.py         # the viewer's Deep tab
+deep_stats.py        # the deep analysis over all plays — docs/deep-analysis.md §9
+profile_deep.py      # the profile's Deep tab
+pattern_view.py      # the viewer's Pattern Analysis tab, and what it shares with the profile's
+profile_patterns.py  # the profile's Patterns tab
 practice.py          # practice diffs — docs/practice-diffs.md
 desk.py              # JSON for the workspace-15 Quickshell desk (~/.config/quickshell/dashboard/replay/)
 profile.py           # profiles (SQLite), stored playstyle data, per-replay summary cache

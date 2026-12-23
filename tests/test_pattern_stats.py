@@ -1,16 +1,20 @@
 """Tests for pattern weakness — §8.1."""
+import dataclasses
 import json
 import math
+import re
 
 import pytest
 
 from classifier import build_profile
-from pattern_reader import NoteRecord, Hand, Finger, DensityBucket, read_patterns
+from pattern_reader import NoteRecord, Hand, Finger, DensityBucket, gap_snap, read_patterns
 from pattern_stats import (
     Breakdown, Cell, PatternCounts, PatternStats, build_pattern_stats, colour_key, position_key, change_key,
     find_pattern_weakness, hand_breakdown, poisson_sf, peer_ratio, describe,
+    finger_key, gap_key, note_keys, occurrences, snapped_colour_key, usual_non300,
     stats_to_dict, stats_from_dict, START, POSITION_CAP, PATTERN_PEER_RATIO,
 )
+from presses import Press
 from problems import MIN_PEERS
 
 _FINGER = {Hand.L: Finger.M1, Hand.R: Finger.K1}
@@ -76,9 +80,8 @@ def test_change_key():
 def test_each_stream_note_is_counted_once_per_breakdown():
     recs = [_rec(0, "D")] + _stream("DKDKD", start=500) + [_rec(2000, "K")]
     s = build_pattern_stats([(recs, 1.0)], _FLAT)
-    for b in Breakdown:
-        if b != Breakdown.CHANGE:
-            assert sum(c.n for (bb, _), c in s.cells.items() if bb == b) == 5
+    for b in (Breakdown.COLOUR, Breakdown.POSITION):
+        assert sum(c.n for (bb, _), c in s.cells.items() if bb == b) == 5
     assert sum(c.n for (bb, _), c in s.cells.items() if bb == Breakdown.CHANGE) == 3
 
 
@@ -192,3 +195,99 @@ def test_counts_of_separate_replays_merge_into_the_same_stats(fixture_replay, fi
     for k, c in together.cells.items():
         assert (apart.cells[k].n, apart.cells[k].observed) == (c.n, c.observed)
         assert apart.cells[k].expected == pytest.approx(c.expected)
+
+
+# ---------------------------------------------------------------------------
+# Snappings, gaps and fingers (v2)
+# ---------------------------------------------------------------------------
+
+def _timed(times, colours, snaps=None, presses=None):
+    recs = [_rec(t, c, stream=0, pos=i) for i, (t, c) in enumerate(zip(times, colours))]
+    for i, s in enumerate(snaps or ()):
+        recs[i] = dataclasses.replace(recs[i], gap_snap=s)
+    for i, key in enumerate(presses or ()):
+        recs[i] = dataclasses.replace(recs[i], press=Press(key, 0.0, "300"))
+    return recs
+
+
+@pytest.mark.parametrize("gap,snap", [(500, 1), (250, 2), (167, 3), (125, 4), (83, 6), (62, 8), (31, 16), (100, None), (900, None)])
+def test_gap_snap_at_120_bpm(gap, snap):
+    assert gap_snap(gap, 500.0) == snap
+
+
+def test_gap_key_needs_a_burst_on_both_sides():
+    burst = [0, 80, 160]
+    assert gap_key(_timed(burst + [320, 400], "DDKKD"), 3) == "K·K"
+    assert gap_key(_timed(burst + [400, 480], "DDKDD"), 3) == "K··D"
+    assert gap_key(_timed(burst + [560, 720], "DDKDD"), 3) is None      # a lone note after it
+    assert gap_key(_timed(burst + [290, 370], "DDKDD"), 3) is None      # not a whole number of steps
+    assert gap_key(_timed(burst + [560], "DDKD"), 3) is None            # nothing after it
+    assert gap_key(_timed(burst + [240, 320], "DDKDD"), 3) is None      # no gap
+
+
+def test_gap_counts_only_after_bursts_at_stream_speed():
+    fast, slow = ([t * k for t in (0, 80, 160, 320, 400)] for k in (1, 2))
+    assert (Breakdown.GAP, "K·K") in note_keys(_timed(fast, "DDKKD"), 3, 1.0)
+    assert (Breakdown.GAP, "K·K") not in note_keys(_timed(slow, "DDKKD"), 3, 1.0)
+    assert (Breakdown.GAP, "K·K") in note_keys(_timed(slow, "DDKKD"), 3, 1.5)      # DT
+
+
+def test_snapped_key_is_cut_where_the_snapping_starts():
+    recs = _timed([0, 125, 250, 333, 416], "KDKKD", [None, 4, 4, 6, 6])
+    assert snapped_colour_key(recs, 4) == "1/6 |KKD"
+    assert snapped_colour_key(recs, 2) == "1/4 |KDK"
+    assert (Breakdown.SWITCH, "1/4→1/6") in note_keys(recs, 3, 1.0)
+    assert not any(b == Breakdown.SWITCH for b, _ in note_keys(recs, 4, 1.0))
+
+
+def test_finger_key_is_the_same_hands_last_finger():
+    times = [0, 80, 160, 240]
+    assert finger_key(_timed(times, "KDKD", presses=[2, 4, 2, 4]), 2) == "Lk Lk"
+    assert finger_key(_timed(times, "KDDD", presses=[2, 4, 1, 4]), 2) == "Lk Ld"
+    assert finger_key(_timed(times, "KKKD", presses=[2, 2, 2, 4]), 2) is None      # not by turns
+
+
+def test_occurrences_find_the_judged_notes():
+    recs = _stream("KDDKDKDDKD")
+    assert occurrences(recs, 1.0, Breakdown.COLOUR, "KDDKD") == [4, 9]
+
+
+def test_cells_count_misses_and_average_the_timing():
+    recs = _stream("DDDD", bad=(2,))
+    recs[2] = dataclasses.replace(recs[2], offset_ms=30.0)
+    recs[3] = dataclasses.replace(recs[3], hand=None, hit_quality="miss", offset_ms=float("nan"))
+    c = build_pattern_stats([([_rec(-500)] + recs, 1.5)], _FLAT).cells[(Breakdown.CHANGE, "even")]
+    assert (c.n, c.observed, c.misses) == (2, 2, 1)
+    assert c.mean_offset == pytest.approx(20.0)                  # real ms, of the hit one
+
+
+def test_findings_at_one_snapping_only_when_asked():
+    stats = PatternStats(cells={(Breakdown.SNAPPED, "1/6 KDDKD"): Cell(1000, 200, 50.0),
+                                (Breakdown.COLOUR, "KDDKD"): Cell(1000, 200, 50.0)}, hands={})
+    assert [f.breakdown for f in find_pattern_weakness(stats, {})] == [Breakdown.COLOUR]
+    assert [f.key for f in find_pattern_weakness(stats, {}, snap=6)] == ["1/6 KDDKD"]
+    assert find_pattern_weakness(stats, {}, snap=4) == []
+
+
+def test_without_peers_a_clear_but_tiny_excess_is_not_flagged():
+    stats = PatternStats(cells={(Breakdown.COLOUR, "KDDKD"): Cell(1_000_000, 53_000, 50_000.0)}, hands={})
+    assert find_pattern_weakness(stats, {}) == []
+
+
+def test_usual_non300_uses_the_same_speeds():
+    recs = _timed([0, 125, 250, 375], "DDDD", [None, 4, 4, 4])
+    key = (Breakdown.SNAP, "1/4")
+    own = PatternStats(cells={}, hands={}, speeds={key: {125: (100, 20), 80: (100, 90)}})
+    assert usual_non300(recs, 1.0, own, *key) == pytest.approx(0.6)
+    assert usual_non300(recs, 1.25, own, *key) == pytest.approx(3 * 0.55)      # 100 ms: never played, so the average
+    assert usual_non300(recs, 1.0, PatternStats(cells={}, hands={}), *key) is None
+
+
+def test_stored_stats_round_trip_and_old_cells_load():
+    stats = PatternStats(cells={(Breakdown.GAP, "K·K"): Cell(100, 9, 5.0, 2, 31.5)}, hands={},
+                         speeds={(Breakdown.GAP, "K·K"): {120: (100, 9)}})
+    assert stats_from_dict(json.loads(json.dumps(stats_to_dict(stats)))) == stats
+    old = stats_to_dict(stats)
+    old["cells"] = json.loads(re.sub(r"\[100, 9, 5\.0,[^\]]*\]", "[100, 9, 5.0]", json.dumps(old["cells"])))
+    old.pop("speeds")
+    assert stats_from_dict(old).cells[(Breakdown.GAP, "K·K")] == Cell(100, 9, 5.0)

@@ -21,7 +21,7 @@ from osr_parser import parse_osr
 from osu_parser import detect_songs_folder, parse_osu
 from pattern_reader import read_patterns
 from problems import compare_to_peers, find_alt_breaks, find_off_style, find_weak_zones
-from pattern_stats import Breakdown, build_pattern_stats, find_pattern_weakness
+from pattern_stats import PATTERN_SNAPS, Breakdown, build_pattern_stats, find_pattern_weakness
 
 pytestmark = pytest.mark.corpus
 
@@ -261,10 +261,10 @@ def _shuffled_within_speed(replays, seed):
     out = [list(records) for records, _, _ in replays]
     rng = random.Random(seed)
     for cells in slots.values():
-        results = [replays[ri][0][i].hit_quality for ri, i in cells]
+        results = [(replays[ri][0][i].hit_quality, replays[ri][0][i].offset_ms) for ri, i in cells]
         rng.shuffle(results)
-        for (ri, i), q in zip(cells, results):
-            out[ri][i] = dataclasses.replace(out[ri][i], hit_quality=q)
+        for (ri, i), (q, off) in zip(cells, results):
+            out[ri][i] = dataclasses.replace(out[ri][i], hit_quality=q, offset_ms=off)
     return [(recs, rate) for recs, (_, rate, _) in zip(out, replays)]
 
 
@@ -273,10 +273,12 @@ NULL_MAX_FLAGS_PER_PLAYER = 0.1   # §8.1: measured 0.018 over 10 shuffles; real
 
 
 def test_almost_no_pattern_flags_without_a_pattern_effect(corpus, profiles, pattern_stats):
-    # ~600 significance tests per shuffle at α = 0.001, so the odd chance flag is expected
-    flags = sum(
-        len(find_pattern_weakness(
-            build_pattern_stats(_shuffled_within_speed(replays, seed), profiles[folder][1].non300_curve),
-            _pattern_peers(pattern_stats, folder)))
-        for seed in range(NULL_SHUFFLES) for folder, (_, replays) in corpus.items())
-    assert flags <= NULL_MAX_FLAGS_PER_PLAYER * NULL_SHUFFLES * len(corpus), flags
+    # Thousands of significance tests per shuffle at α = 0.001, so the odd chance flag is expected
+    flags = {snap: 0 for snap in (None, *PATTERN_SNAPS)}
+    for seed in range(NULL_SHUFFLES):
+        for folder, (_, replays) in corpus.items():
+            stats = build_pattern_stats(_shuffled_within_speed(replays, seed), profiles[folder][1].non300_curve)
+            for snap in flags:
+                flags[snap] += len(find_pattern_weakness(stats, _pattern_peers(pattern_stats, folder), snap))
+    print("chance flags per player:", {s: n / (NULL_SHUFFLES * len(corpus)) for s, n in flags.items()})
+    assert all(n <= NULL_MAX_FLAGS_PER_PLAYER * NULL_SHUFFLES * len(corpus) for n in flags.values()), flags

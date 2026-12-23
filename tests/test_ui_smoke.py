@@ -3,7 +3,10 @@ Headless smoke tests for the replay viewer and profile viewer: every tab renders
 with and without stored playstyle data. They check that drawing doesn't crash,
 not what it looks like.
 """
+import dataclasses
 import os
+import random
+import threading
 import time
 from pathlib import Path
 
@@ -14,15 +17,18 @@ import pygame
 import pytest
 
 import profile as store
+import viewer
 from analyzer import analyze
-from pattern_reader import read_patterns
+from classifier import build_profile
+from explain import explain
+from pattern_reader import extra_presses, read_patterns
 from problems import replay_playstyle, MIN_PEERS
 from pattern_stats import (Breakdown, Cell, PatternFinding, PatternStats, ReplayPatterns,
                            build_pattern_stats, replay_patterns)
 from profile_viewer import (ProfileViewer, _TABS, SORTS, comfort_extremes, list_rows, mods_summary, nice_step, short_mods,
                             monthly_trend, recent_median, replay_matches, sort_replays,
                             toggle_token)
-from viewer import (BG, HIT_TICK_FADE_S, ISSUES_TAB, SPEEDS, JudgeTimeline, issue_notes, merge_clusters, press_judgements, span_stats, TIMELINE_H, TIMELINE_W, TIMELINE_X, TIMELINE_Y,
+from viewer import (BG, COL_SPLIT, LINE_COL, HIT_TICK_FADE_S, ISSUES_TAB, SPEEDS, JudgeTimeline, issue_notes, merge_clusters, press_judgements, span_stats, TIMELINE_H, TIMELINE_W, TIMELINE_X, TIMELINE_Y,
                     Viewer, beat_ticks, client_windows, key_presses)
 from osu_parser import TimingPoint, hit_windows_for_od, rate_adjusted_od
 from osr_parser import KEY_K1, KEY_K2, KEY_M1, KEY_M2, ReplayFrame
@@ -229,7 +235,252 @@ def test_cached_graphs_look_the_same_as_drawing_them(screen, fixture_replay, fix
                  v._draw_timeline, v._draw_hit_ticks, v._draw_timeline_cursor, v._draw_controls,
                  v._draw_stats_panel):
         draw(screen)
+    pygame.draw.line(screen, LINE_COL, (v.vx(COL_SPLIT), 0), (v.vx(COL_SPLIT), v.H))
     assert pygame.image.tobytes(cached, "RGB") == pygame.image.tobytes(screen, "RGB")
+
+
+def test_redrawing_only_what_changed_looks_like_redrawing_everything(screen, fixture_replay, fixture_beatmap):
+    records = read_patterns(fixture_replay, fixture_beatmap)
+    v = _viewer(screen, fixture_replay, fixture_beatmap,
+                playstyle=replay_playstyle(records, fixture_replay.mod_rate, None))
+    v._issues = [ProblemSection(30000 + i * 5000, 31000 + i * 5000, "miss_cluster", "2 misses in 1.0s", 0.4)
+                 for i in range(30)]
+    v.deep.data = explain(records, fixture_replay.mod_rate)
+    rng = random.Random(1)
+    v._seek(29000.0)
+    v.playing = True
+    v._audio_ms = lambda: -1.0   # the clock runs on the frame times
+    steps = [lambda: setattr(v, "_active_tab", rng.randrange(5)), lambda: v._seek(rng.uniform(0, 90000)),
+             lambda: v._wheel(rng.choice((-2, 1))), lambda: _press(v, pygame.K_l), lambda: _press(v, pygame.K_DOWN),
+             lambda: _press(v, pygame.K_PERIOD), lambda: _press(v, pygame.K_LEFTBRACKET),
+             lambda: setattr(v, "playing", not v.playing), lambda: setattr(v, "problem_scroll", rng.randrange(9)),
+             lambda: v._volumes.update(hits=rng.random())]
+    redrawn = 0
+    for i in range(250):
+        if i % 5 == 0:
+            rng.choice(steps)()
+        v.frame(0.016)
+        redrawn += sum(r.w * r.h for r in v.dirty)
+        shown = pygame.image.tobytes(screen, "RGB")
+        v.invalidate()
+        v._draw_all()
+        assert shown == pygame.image.tobytes(screen, "RGB"), f"step {i}, tab {v._active_tab}"
+    assert redrawn < 250 * screen.get_width() * screen.get_height() * 0.5
+
+
+def test_deep_tab(screen, fixture_replay, fixture_beatmap):
+    # The fixture has no misses: leave out every 100th press
+    fixture_replay = dataclasses.replace(
+        fixture_replay, hit_events=[e for i, e in enumerate(fixture_replay.hit_events) if i % 100 != 50])
+    records = read_patterns(fixture_replay, fixture_beatmap)
+    data = explain(records, fixture_replay.mod_rate, extra_presses(fixture_replay, fixture_beatmap))
+    assert data.moments
+    v = _viewer(screen, fixture_replay, fixture_beatmap, deep=lambda: data)
+    _press(v, pygame.K_d)
+    while v.deep.data is None:
+        v.frame(0.0)
+    made = []
+    v.on_practice_diff = made.append
+    for i in range(2 + len(data.moments)):          # summary, hands, every moment
+        v.deep.select(i)
+        v.frame(0.0)
+    _press(v, pygame.K_UP)
+    v.deep.select(2)
+    v.frame(0.0)
+    v._mouse_down(v.deep.buttons["practice"].center)
+    assert made == [data.moments[0]]
+    v._mouse_down(v.deep.buttons["loop"].center)
+    assert v.playing and v._loop == (max(0.0, data.moments[0].start_ms - 1500.0), data.moments[0].end_ms + 1000.0)
+    v._mouse_down(v.deep.row_rects[0][0].center)
+    assert v.deep.moment() is None or v.deep.scroll
+    v.close()                                       # it was playing: pygame mustn't quit under it
+
+
+def test_open_deep_at_waits_for_the_analysis(screen, fixture_replay, fixture_beatmap):
+    missed = dataclasses.replace(
+        fixture_replay, hit_events=[e for i, e in enumerate(fixture_replay.hit_events) if i % 100 != 50])
+    data = explain(read_patterns(missed, fixture_beatmap), missed.mod_rate)
+    v = _viewer(screen, missed, fixture_beatmap)
+    last = max(data.moments, key=lambda m: m.start_ms)
+    v.open_deep_at(last.start_ms + 5)
+    v.frame(0.0)                                    # not there yet
+    v._deep_result.append(data)
+    v.frame(0.0)
+    assert v.deep.moment() is last
+    assert v.game_time == pytest.approx(last.start_ms + 5 - 1500.0)
+
+
+def test_profile_deep_tab(screen, fixture_replay, fixture_beatmap):
+    missed = dataclasses.replace(
+        fixture_replay, hit_events=[e for i, e in enumerate(fixture_replay.hit_events) if i % 100 != 50])
+    run = read_patterns(missed, fixture_beatmap), 1.0, extra_presses(missed, fixture_beatmap)
+    md5s = [f"r{i}" for i in range(24)]
+    dates = {m: f"202{4 + i // 12}-03-{1 + i % 12:02d}" for i, m in enumerate(md5s)}
+    store.save_playstyle_from(fixture_replay.player_name, [(m, lambda: run) for m in md5s], dates=dates,
+                              maps={m: "map" for m in md5s})
+    for peer in range(3):
+        store.save_playstyle(f"peer{peer}", [(*run[:2], f"p{peer}", run[2])])
+    replays = [{**_rec(m, "Alpha [Oni]", "", dates[m]), "osr_path": __file__, "osu_path": __file__} for m in md5s]
+    pv = ProfileViewer({**_profile_dict(fixture_replay), "replays": replays}, None, screen)
+    pv._active_tab = _TABS.index("Deep")
+    pv.frame(0.0)
+    place, rec = pv._deep.places[0]
+    assert rec["replay_md5"] == "r23" and (place.missed, place.plays) == (10, 10)
+    pv._handle_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_DOWN, mod=0))
+    pv._handle_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_DOWN, mod=0))
+    assert pv._deep.selected == 1
+    pv._handle_click(pv._deep.row_rects[0][0].center, 1)
+    assert pv._result is rec and pv._result_at == place.start_ms and not pv._running
+    # a player whose data is from before the tab, and one without data
+    pv._stored = dataclasses.replace(pv._stored, mistakes=None)
+    pv.on_rebuild = lambda: None
+    pv.frame(0.0)
+    assert pv._rebuild_rect is not None
+    pv._stored = None
+    pv.frame(0.0)
+
+
+def test_pattern_tab_goes_to_what_went_wrong(screen, fixture_replay, fixture_beatmap):
+    missed = dataclasses.replace(
+        fixture_replay, hit_events=[e for i, e in enumerate(fixture_replay.hit_events) if i % 20 != 10])
+    records = read_patterns(missed, fixture_beatmap)
+    profile = build_profile([(records, missed.mod_rate)])
+    own = build_pattern_stats([(records, missed.mod_rate)], profile.non300_curve)
+    v = Viewer(missed, fixture_beatmap, analyze(missed, fixture_beatmap), existing_screen=screen,
+               patterns=replay_patterns(records, missed.mod_rate, profile.non300_curve, own, {}, 20))
+    v._active_tab = 1
+    tab = v.pattern_tab
+    for kind, _ in tab.KINDS:
+        for snap in (None, *tab.snaps):
+            tab.snap, tab.kind = snap, kind
+            tab._fill()
+            v.frame(0.0)
+            assert len(tab.table.rects) == min(len(tab.rows), tab.table.fits)
+    tab.snap, tab.kind = None, "patterns"
+    tab._fill()
+    v.frame(0.0)
+    recs = tab.data.records
+    assert tab.spots and all(recs[i].hit_quality != "300" for i in tab.spots)
+    v._mouse_down(tab.buttons["jump"].center)
+    assert tab.spot == 0
+    v._mouse_down(tab.table.rects[0][0].center)      # the chosen row again: the next one
+    assert tab.spot == 1 % len(tab.spots)
+    first = tab.selected
+    _press(v, pygame.K_DOWN)
+    assert tab.selected != first and tab.spot == -1
+    v.frame(0.0)
+    v._mouse_down(tab.side_rects[0][0].center)
+    assert tab.selected == (tab.side_rects[0][1].breakdown, tab.side_rects[0][1].key)
+    v.close()
+
+
+def test_pattern_tab_without_data_ignores_keys(screen, fixture_replay, fixture_beatmap):
+    v = _viewer(screen, fixture_replay, fixture_beatmap)
+    v._active_tab = 1
+    for key in (pygame.K_DOWN, pygame.K_RETURN):
+        _press(v, key)
+        v.frame(0.0)
+
+
+def test_profile_patterns_tab(screen, fixture_replay, fixture_beatmap):
+    missed = dataclasses.replace(
+        fixture_replay, hit_events=[e for i, e in enumerate(fixture_replay.hit_events) if i % 20 != 10])
+    run = read_patterns(missed, fixture_beatmap), 1.0, extra_presses(missed, fixture_beatmap)
+    md5s = [f"r{i}" for i in range(24)]
+    store.save_playstyle_from(fixture_replay.player_name, [(m, lambda: run) for m in md5s],
+                              dates={m: f"202{4 + i // 12}-03-01" for i, m in enumerate(md5s)}, maps={m: "map" for m in md5s})
+    pv = ProfileViewer(_profile_dict(fixture_replay), None, screen)
+    pv._active_tab = _TABS.index("Patterns")
+    tab = pv._patterns
+    for size in (screen.get_size(), (700, 500)):
+        pv.screen = pygame.Surface(size)
+        pv.frame(0.0)
+        for rect, (name, value) in list(tab.chip_rects):
+            pv._handle_click(rect.center, 1)
+            assert getattr(tab, name) == value
+            pv.frame(0.0)
+    pv.screen = screen
+    tab.kind, tab.snap = "patterns", None
+    tab._fill()
+    pv.frame(0.0)
+    pv._handle_click(tab.table.rects[1][0].center, 1)
+    assert tab.selected == (tab.rows[1].breakdown, tab.rows[1].key)
+    pv._handle_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_DOWN, mod=0))
+    assert tab.selected == (tab.rows[2].breakdown, tab.rows[2].key)
+    # stored before snappings were counted: asks for a rebuild
+    old = dataclasses.replace(pv._stored, patterns=PatternStats(
+        {k: c for k, c in pv._stored.patterns.cells.items() if k[0] == Breakdown.COLOUR}, {}))
+    tab.load(old, {})
+    pv.frame(0.0)
+    assert tab.stats is None
+
+
+def test_deep_tab_says_when_it_failed(screen, fixture_replay, fixture_beatmap, capsys):
+    v = _viewer(screen, fixture_replay, fixture_beatmap, deep=lambda: 1 / 0)
+    for _ in range(200):
+        if "failed" in v.deep.message:
+            break
+        time.sleep(0.01)
+    assert "failed" in v.deep.message
+    v._active_tab = 4
+    v.frame(0.0)
+
+
+def test_nothing_is_redrawn_while_paused(screen, fixture_replay, fixture_beatmap):
+    v = _viewer(screen, fixture_replay, fixture_beatmap)
+    for tab in range(5):
+        v._active_tab = tab
+        v.frame(0.01)
+        assert v.dirty
+        v.frame(0.01)   # what's under the mouse is known now
+        v.frame(0.01)
+        assert v.dirty == []
+
+
+def test_profile_pages_say_when_a_mouse_move_changes_them(screen, fixture_replay):
+    base = _profile_dict(fixture_replay)
+    replays = [{**_rec(str(i), f"Map {i % 12}", "DT", f"2026-{1 + i % 9:02d}-11"), "accuracy": 90.0 + i % 10, "ur": 100.0,
+                "osr_path": __file__, "osu_path": __file__,
+                "bpm_acc": [{"bpm": 150 + 10 * (i % 9), "acc": 95.0, "total": 100, "n300": 90, "n100": 8, "nmiss": 2}]}
+               for i in range(60)]
+    pv = ProfileViewer({**base, "replays": replays}, None, screen)
+    rng = random.Random(3)
+    w, h = screen.get_size()
+    for tab in range(len(_TABS)):
+        pv._active_tab = tab
+        pv.frame(0)
+        changes = 0
+        for _ in range(150):
+            before = pygame.image.tobytes(screen, "RGB")
+            pv.handle_event(pygame.event.Event(pygame.MOUSEMOTION, pos=(rng.randrange(w), rng.randrange(h)),
+                                               rel=(0, 0), buttons=(0, 0, 0)))
+            said = pv.hover_changed
+            pv.frame(0)
+            changes += said
+            assert said or before == pygame.image.tobytes(screen, "RGB"), f"tab {tab}"
+        assert changes < 150
+        assert changes > 0 or _TABS[tab] not in ("Overview", "Search")
+
+
+def test_the_song_joins_once_it_is_decoded(screen, fixture_replay, fixture_beatmap, monkeypatch, tmp_path):
+    song = tmp_path / "song.mp3"
+    song.write_bytes(b"x")
+    go = threading.Event()
+
+    class Song(viewer.SilentSong):
+        def __init__(self, path):
+            go.wait(5)
+            super().__init__(60000)
+
+    monkeypatch.setattr(viewer, "SongPlayer", Song)
+    v = _viewer(screen, fixture_replay, dataclasses.replace(fixture_beatmap, folder=tmp_path, audio_file=song.name))
+    v.frame(0.01)
+    assert not v.audio_loaded and not v.music_missing
+    go.set()
+    v._song_loader.join(5)
+    v.frame(0.01)
+    assert v.audio_loaded and not v.music_missing
+    v.close()
 
 
 def test_graph_cache_is_opaque(screen, fixture_replay, fixture_beatmap):

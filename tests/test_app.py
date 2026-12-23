@@ -16,11 +16,12 @@ from analyzer import ProblemSection
 import config as cfg
 import main
 import osu_parser
+from explain import explain
 import profile as store
 from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, ProgressDialog
 from compare_view import CompareScreen
 from profile_viewer import SEARCH_TAB, ProfileViewer
-from viewer import Viewer
+from viewer import DEEP_TAB, Viewer
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -242,6 +243,22 @@ def test_every_screen_draws_with_the_bar_menus_and_dialogs(app):
             app.dialogs.clear()
 
 
+def test_the_screen_under_a_dialog_is_drawn_once(app, monkeypatch):
+    app.pm.create_profile("Alpha")
+    app.show_profile(app.pm.find_profile("Alpha"))
+    app.about_dialog()
+    app.frame(0.01)
+    first = pygame.image.tobytes(app.display, "RGB")
+    drawn = []
+    monkeypatch.setattr(app.screen, "frame", lambda *a: drawn.append(a))
+    for _ in range(3):
+        app.frame(0.01)
+    assert not drawn and pygame.image.tobytes(app.display, "RGB") == first
+    app.dialogs.clear()
+    app.frame(0.01)
+    assert drawn                                                    # gone: the screen is drawn again
+
+
 def test_adding_a_folder_hashes_the_songs_folder_once(app, tmp_path, monkeypatch):
     folder = tmp_path / "replays"
     folder.mkdir()
@@ -434,3 +451,49 @@ def test_beatmap_folders_can_be_stable_lazer_or_both(app, tmp_path):
     app.dialogs[-1].field.value = ""                         # empty: don't use it
     _key(app, pygame.K_RETURN)
     assert app.map_folders == [lazer]
+
+
+def test_a_new_window_surface_is_drawn_on_completely(app, monkeypatch):
+    # On Wayland a resize leaves the old surface dead: the window stayed black
+    app.frame(0.01)
+    new = pygame.Surface((1280, 720), 0, 32)
+    monkeypatch.setattr(pygame.display, "get_surface", lambda: new)
+    drawn = app.frame(0.01)
+    assert app.display is new and new.get_rect() in drawn
+    bar = pygame.Rect(0, 0, 1280, app.bar_h)
+    assert len({tuple(new.get_at((x, bar.centery))) for x in range(1280)}) > 2   # the top bar is there too
+
+
+def test_a_place_in_the_profile_opens_in_the_replays_deep_tab(app):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    app.profile_of_replay()
+    rec = {**app.profile["replays"][0], "osu_path": str(FIXTURES / "map.osu")}
+    app.screen._open_replay(rec, 30000)
+    app.handle_event(pygame.event.Event(pygame.MOUSEMOTION, pos=(0, 0), rel=(0, 0), buttons=(0, 0, 0)))
+    _settle(app)
+    assert isinstance(app.screen, Viewer) and app.screen._active_tab == DEEP_TAB
+    assert app.screen.game_time == pytest.approx(28500.0)
+
+
+def test_the_deep_analysis_uses_the_other_plays_of_the_map(app, monkeypatch):
+    app.open_path(str(FIXTURES / "replay.osr"))
+    _settle(app)
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], "Create profile").rect)
+    app.frame(0.01)
+    profile = app.pm.find_profile(app.loaded.replay.player_name)
+    other = {**profile["replays"][0], "replay_md5": "other"}
+    gone = {**other, "replay_md5": "gone", "osr_path": "/nowhere.osr"}
+    for rec in (other, gone):
+        app.pm.add_replay(profile, rec)
+    assert len(app.pm.plays_of_map(profile["aliases"][-1].upper(), other["beatmap_md5"], 10)) == 3
+    assert app.pm.plays_of_map("nobody", other["beatmap_md5"], 10) == []
+    given = {}
+    monkeypatch.setattr(app_shell, "explain", lambda *a: given.update(others=a[-1]) or real(*a))
+    real = explain
+    assert app.loaded.deep().summary == ("No misses.",)
+    assert len(given["others"]) == 1      # not this play itself, nor the one without a file

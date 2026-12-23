@@ -21,7 +21,6 @@ from pathlib import Path
 
 import config as cfg
 from app import load_replay, new_replays, watch_folders
-from osr_parser import parse_osr
 from osu_parser import detect_lazer_folder, detect_songs_folder
 from pattern_stats import describe, find_pattern_weakness
 from practice import can_practice, import_into_osu, write_practice_diff
@@ -71,7 +70,7 @@ def _title_from_file(path: Path, player: str) -> str:
 
 def recent(profile_name: str, limit: int = RECENT_LIMIT) -> dict:
     pm = ProfileManager()
-    profile = pm.find_profile(profile_name)
+    profile = pm.find_profile(profile_name, with_replays=False)
     if profile is None:
         return {"error": f"No profile named {profile_name}"}
     names = {n.lower() for n in [profile["display_name"], *profile.get("aliases", [])]}
@@ -85,7 +84,7 @@ def recent(profile_name: str, limit: int = RECENT_LIMIT) -> dict:
         "new": True, "t": _mtime(str(p)),
     } for p, r in found if r.player_name.lower() in names]
 
-    records = sorted(profile["replays"], key=lambda r: r.get("date", ""), reverse=True)[:limit * 2]
+    records = pm.latest_replays(profile, limit * 2)
     saved = [{
         "osr": r.get("osr_path", ""), "md5": r["replay_md5"], "date": r.get("date", ""),
         "title": r.get("beatmap_title", "?"), "mods": r.get("mods") or "NM",

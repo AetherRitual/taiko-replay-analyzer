@@ -23,7 +23,7 @@ from pattern_reader import read_patterns, DensityBucket
 from classifier import build_profile, label
 from mass_add import is_lazer_folder, load_records, md5_index, osr_paths, player_runs
 from problems import find_replay_problems, find_weak_zones, compare_to_peers
-from profile import playstyle_for, save_playstyle
+from profile import ProfileManager, playstyle_for, save_playstyle
 import config as cfg
 
 WINDOW_CLASS = "taiko-replay-analyzer"
@@ -256,7 +256,7 @@ def _cmd_problems(args) -> None:
         # Built in-run; excludes the replay under analysis (§5.2)
         paths = [p for p in osr_paths(args.baseline) if p.resolve() != target.resolve()]
         _, runs = player_runs(paths, index)
-        baseline = build_profile((recs, rate) for recs, rate, _ in runs)
+        baseline = build_profile((recs, rate) for recs, rate, *_ in runs)
     elif own is not None:
         baseline = own.profile
         if replay.replay_md5 in own.replay_md5s:
@@ -289,7 +289,6 @@ def _cmd_problems(args) -> None:
 
 
 def _cmd_create_profile(args) -> None:
-    from profile import ProfileManager
     pm   = ProfileManager()
     name = args.create_profile.strip()
     new_aliases = [a.strip() for a in args.aliases.split(",")
@@ -319,7 +318,6 @@ def _cmd_create_profile(args) -> None:
 
 
 def _cmd_delete_profile(args) -> None:
-    from profile import ProfileManager
     pm      = ProfileManager()
     name    = args.delete_profile.strip()
     profile = pm.find_profile(name)

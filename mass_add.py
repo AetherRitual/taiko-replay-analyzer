@@ -15,7 +15,7 @@ import profile
 
 from osr_parser import parse_osr
 from osu_parser import parse_osu
-from pattern_reader import read_patterns
+from pattern_reader import extra_presses, read_patterns
 
 
 def md5_index(songs_folder: Path) -> dict[str, Path]:
@@ -47,12 +47,13 @@ def load_records(path: Path, index: dict[str, Path]):
 
 
 def player_runs(paths: list[Path], index: dict[str, Path]):
-    """Load a batch of one player's replays → (dominant player name, [(records, mod_rate, md5)])."""
+    """Load a batch of one player's replays → (dominant player name, [(records, mod_rate, md5, extra presses)])."""
     runs, names = [], {}
     for p in paths:
         if (x := load_records(p, index)):
             replay, records = x
-            runs.append((records, replay.mod_rate, replay.replay_md5))
+            runs.append((records, replay.mod_rate, replay.replay_md5,
+                         extra_presses(replay, parse_osu(index[replay.beatmap_md5]))))
             names[replay.player_name] = names.get(replay.player_name, 0) + 1
     return (max(names, key=names.get) if names else None), runs
 

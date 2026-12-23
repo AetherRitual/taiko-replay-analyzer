@@ -1,12 +1,11 @@
 """End-to-end tests for read_patterns() — §3."""
 import dataclasses
 import math
-import pytest
 from osr_parser import MOD_DOUBLETIME
 from osu_parser import NOTE_DON, NOTE_KAT
 from pattern_reader import (
     read_patterns,
-    Hand, DensityBucket, NoteRecord,
+    Hand, DensityBucket,
 )
 
 

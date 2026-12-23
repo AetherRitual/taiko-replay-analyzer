@@ -26,10 +26,12 @@ import config as cfg
 from analyzer import analyze, analyze_portable
 from classifier import label as playstyle_label
 from compare_view import CompareScreen
+from explain import OTHER_PLAYS, DeepAnalysis, explain
 from mass_add import BeatmapIndex, is_lazer_folder
+from osr_header import read_osr_header
 from osr_parser import parse_osr
 from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
-from pattern_reader import read_patterns
+from pattern_reader import extra_presses, read_patterns
 from pattern_stats import replay_patterns
 from practice import CONTEXT_S, can_practice, import_into_osu, write_practice_diff
 from problems import replay_playstyle
@@ -38,11 +40,15 @@ from profile import (PROFILE_DIR, ProfileManager, ReplaySummary, SummaryCache, b
 from profile_viewer import (ACCENT, BG, DIM_TEXT, GOLD, H300_COL, LINE_COL, MISS_COL, PANEL_BG,
                             TEXT_COL, ProfileViewer)
 from ui_common import FONT_PREF, sysfont
-from viewer import Viewer
+from viewer import OPAQUE_MASKS, Viewer
 
 BASE_W, BASE_H = 1920, 1080
 BAR_H = 34                       # top bar height, virtual px
-FPS = 240
+FPS = 300                       # the cap: the author's fastest monitor; only what changed is drawn
+IDLE_REDRAW_MS = 500            # screens that don't move are redrawn this often, besides after every input
+# The window may have lost what was on it: everything is redrawn
+REPAINT_EVENTS = {pygame.VIDEOEXPOSE, pygame.VIDEORESIZE, pygame.WINDOWEXPOSED, pygame.WINDOWSHOWN,
+                  pygame.WINDOWRESTORED, pygame.WINDOWSIZECHANGED, pygame.WINDOWDISPLAYCHANGED}
 TOAST_MS = 4000
 WATCH_EVERY_MS = 30_000          # how often the osu! replay folders are checked for new replays
 CORPUS = Path(__file__).parent / "player profile replays"   # the comparison players' replays
@@ -58,10 +64,12 @@ HOVER_BG = (40, 46, 72)
 def viewer_playstyle(replay, beatmap):
     """
     Playstyle (§4/§5) and pattern weakness (§8.1) for the replay viewer, judged
-    against the player's stored baseline and the other stored players.
+    against the player's stored baseline and the other stored players, and a
+    function that makes the deep analysis (docs/deep-analysis.md): it reads the
+    player's other plays of the map, so the viewer runs it in the background.
     """
     if not beatmap.hit_objects:
-        return None, None   # portable mode: no notes
+        return None, None, None   # portable mode: no notes
     own, peers = playstyle_for(replay.player_name)
     records = read_patterns(replay, beatmap)
     playstyle = replay_playstyle(records, replay.mod_rate, own.profile if own else None)
@@ -70,7 +78,22 @@ def viewer_playstyle(replay, beatmap):
         own.patterns if own else None, own.profile.replay_count if own else None,
         {name: p.patterns for name, p in peers.items() if p.patterns is not None},
     )
-    return playstyle, patterns
+
+    def deep() -> DeepAnalysis:
+        others = []
+        for rec in ProfileManager().plays_of_map(replay.player_name, replay.beatmap_md5, OTHER_PLAYS + 1):
+            path = rec.get("osr_path")
+            if rec.get("replay_md5") == replay.replay_md5 or not path or not Path(path).exists():
+                continue
+            try:
+                others.append(read_patterns(parse_osr(path), beatmap))
+            except Exception:   # a damaged replay file: the analysis does without it
+                continue
+        return explain(records, replay.mod_rate, extra_presses(replay, beatmap), own.profile if own else None,
+                       own.hands if own else None, [p.hands for p in peers.values() if p.hands is not None],
+                       [(h.period, h.hands) for h in own.history if h.hands is not None] if own else (),
+                       others[:OTHER_PLAYS])
+    return playstyle, patterns, deep
 
 
 @dataclass
@@ -82,6 +105,7 @@ class LoadedReplay:
     osu_path: Path | None = None
     playstyle: object = None
     patterns: object = None
+    deep: Callable[[], DeepAnalysis] | None = None
     date: str = ""                # as stored in the profile, when opened from one
 
 
@@ -103,8 +127,8 @@ def load_replay(path: Path, folders: list[Path], osu_path: Path | None = None,
     progress(0, 0, "Analyzing…")
     beatmap = parse_osu(osu_path)
     analysis = analyze(replay, beatmap)
-    playstyle, patterns = viewer_playstyle(replay, beatmap)
-    return LoadedReplay(path, replay, beatmap, analysis, osu_path, playstyle, patterns)
+    playstyle, patterns, deep = viewer_playstyle(replay, beatmap)
+    return LoadedReplay(path, replay, beatmap, analysis, osu_path, playstyle, patterns, deep)
 
 
 def find_map(md5: str, folders: list[Path], index: dict[str, Path] | None = None,
@@ -137,7 +161,8 @@ def import_replay(path: Path, folders: list[Path], index: dict[str, Path] | None
     if not pm.add_replay(profile, record):
         return replay.player_name, "skipped"
     if not cache.has([replay.replay_md5]):
-        cache.put(replay.replay_md5, ReplaySummary.of(read_patterns(replay, beatmap), replay.mod_rate))
+        cache.put(replay.replay_md5, ReplaySummary.of(read_patterns(replay, beatmap), replay.mod_rate,
+                                                        extra_presses(replay, beatmap)))
     return replay.player_name, "added"
 
 
@@ -164,7 +189,7 @@ def watch_folders(songs_folder: Path | None, lazer_folder: Path | None) -> list[
 
 def new_replays(folders: list[Path], since: float, known: set[str]) -> tuple[list[tuple[Path, object]], float]:
     """
-    osu!taiko replays in the folders written after `since` (a file time) that no
+    osu!taiko replays (without their key presses) in the folders written after `since` (a file time) that no
     profile has yet, oldest first, and the newest file time seen.
     """
     found, newest = [], since
@@ -179,7 +204,7 @@ def new_replays(folders: list[Path], since: float, known: set[str]) -> tuple[lis
             if mtime <= since:
                 continue
             try:
-                replay = parse_osr(entry.path)
+                replay = read_osr_header(entry.path)
             except Exception:   # a replay still being written, or not a replay
                 continue
             if replay.mode == 1 and replay.replay_md5 not in known:
@@ -641,7 +666,13 @@ class App:
         self._inbox_newest = 0.0                     # file time of the newest replay looked at
         self._watching = None                        # the folder check running, if any
         self._open_at: float | None = None           # open the next replay at this issue / time
+        self._open_deep = False                      # …in its Deep tab
         self._last_watch = -WATCH_EVERY_MS
+        self._bar_shown = None       # what the top bar on screen shows (see _bar_key); None = draw it
+        self._overlays = None        # the menu, messages and dialog over the last frame
+        self._shaded: pygame.Surface | None = None   # the still screen under a dialog, shaded (see frame)
+        self._display_pixels = 0     # where the window surface last drawn on lives (see _take_window_surface)
+        self._idle_tick = -1         # when a still screen was last redrawn, in IDLE_REDRAW_MS steps
         self.mouse = (0, 0)
         self.running = True
         self.clock = pygame.time.Clock()
@@ -766,11 +797,11 @@ class App:
         self._leave_viewer()
         self.loaded = loaded
         v = Viewer(loaded.replay, loaded.beatmap, loaded.analysis, existing_screen=self.content_surface(),
-                   profile=self.profile, playstyle=loaded.playstyle, patterns=loaded.patterns,
+                   profile=self.profile, playstyle=loaded.playstyle, patterns=loaded.patterns, deep=loaded.deep,
                    esc_to_profile=from_profile and self.profile is not None, embedded=True)
         v.origin = (0, self.bar_h)
         if self._open_at is not None:
-            v.open_issue_at(self._open_at)
+            (v.open_deep_at if self._open_deep else v.open_issue_at)(self._open_at)
             self._open_at = None
         if loaded.osu_path is not None and can_practice(loaded.osu_path):
             v.on_practice_diff = lambda problem: self.make_practice_diff(loaded, problem)
@@ -803,15 +834,19 @@ class App:
             self.show_profile(self.profile)
         self.screen._open_search()
 
-    def open_record(self, rec: dict):
-        """A replay from a profile: its beatmap path is already known."""
+    def open_record(self, rec: dict, deep_at: float | None = None):
+        """A replay from a profile: its beatmap path is already known. deep_at: in its Deep tab, at that time."""
         osu = rec.get("osu_path")
-        self.open_path(rec["osr_path"], Path(osu) if osu else None, from_profile=True)
+        self.open_path(rec["osr_path"], Path(osu) if osu else None, from_profile=True, at_ms=deep_at,
+                       deep=deep_at is not None)
 
     def open_path(self, path: str, osu_path: Path | None = None, from_profile: bool = False,
-                  at_ms: float | None = None):
-        """Open a replay; at_ms: at the issue starting there (from the desk), else at that time."""
-        self._open_at = at_ms
+                  at_ms: float | None = None, deep: bool = False):
+        """
+        Open a replay; at_ms: at the issue starting there (from the desk), else at that
+        time. deep: at the moment there in the Deep tab instead.
+        """
+        self._open_at, self._open_deep = at_ms, deep
         p = Path(path).expanduser()
         if p.is_dir():
             self.mass_add_dialog(str(p))
@@ -1077,7 +1112,8 @@ class App:
         def work(job):
             stored, _ = save_playstyle_from(profile["display_name"], items,
                                             lambda i, n: job.progress(i, n, "Reading replays…"),
-                                            {r["replay_md5"]: r.get("date", "") for r in records})
+                                            {r["replay_md5"]: r.get("date", "") for r in records},
+                                            {r["replay_md5"]: r.get("beatmap_md5", "") for r in records})
             return stored
         since_text = f" since {since}" if since else ""
 
@@ -1181,7 +1217,8 @@ class App:
                 profile = pm.find_profile(player)
                 recs = [r for r in profile["replays"] if r.get("date", "") >= profile.get("since", "")]
                 save_playstyle_from(profile["display_name"], playstyle_items(recs),
-                                    dates={r["replay_md5"]: r.get("date", "") for r in recs})
+                                    dates={r["replay_md5"]: r.get("date", "") for r in recs},
+                                    maps={r["replay_md5"]: r.get("beatmap_md5", "") for r in recs})
                 built.append(profile["display_name"])
             return built
 
@@ -1261,9 +1298,9 @@ class App:
             "Ctrl+I add a folder of replays  ·  Ctrl+Q quit  ·  F1 this list",
             ("Replay", GOLD),
             "Space play/pause  ·  ← → seek 5 s (Shift: 30 s)  ·  Home/End start/end  ·  , . speed  ·  [ ] note scroll",
-            "L loop: start, end, off  ·  I Issues tab  ·  P this player's profile  ·  Esc back  ·  Q quit",
+            "L loop: start, end, off  ·  I Issues tab  ·  D Deep tab  ·  ↑↓ Enter (Deep and Pattern tabs) pick one and go there  ·  P this player's profile  ·  Esc back  ·  Q quit",
             ("Profile", GOLD),
-            "Tab next tab  ·  Ctrl+F or / search replays  ·  S sort  ·  ↑↓ Enter pick  ·  Delete remove  ·  "
+            "Tab next tab  ·  Ctrl+F or / search replays  ·  S sort  ·  ↑↓ Enter pick a replay, a pattern or (Deep tab) a place  ·  Delete remove  ·  "
             "B rebuild playstyle data",
             ("Drop a .osr on the window to open it, or a folder to add its replays.", DIM_TEXT),
         ], [Button("Close", lambda: None, primary=True)]))
@@ -1428,6 +1465,8 @@ class App:
         if event.type == pygame.QUIT:
             self.running = False
             return
+        if event.type in REPAINT_EVENTS:
+            self._repaint()
         if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
             self.mouse = event.pos
         if self.dialogs:
@@ -1466,8 +1505,8 @@ class App:
                 if screen.window_closed:
                     self.running = False
                 elif screen._result is not None:
-                    self.open_record(screen._result)
-                    screen._result = None
+                    self.open_record(screen._result, screen._result_at)
+                    screen._result = screen._result_at = None
                 elif self.loaded is not None:
                     self.back_to_replay()
         elif isinstance(screen, CompareScreen) and event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -1479,6 +1518,31 @@ class App:
             screen.handle_event(event)
 
     # ── frame ──────────────────────────────────────────────────────────
+
+    def _repaint(self):
+        """Draw everything in the next frame, not just what changed."""
+        self._bar_shown = None
+        self._shaded = None
+        if isinstance(self.screen, Viewer):
+            self.screen.invalidate()
+
+    def _take_window_surface(self):
+        """
+        The window gets a new, blank surface when it's resized. Only flip() and
+        get_surface() notice; update(rects) would go on showing nothing.
+        """
+        self.display = pygame.display.get_surface()
+        if self.display._pixels_address != self._display_pixels:
+            self._display_pixels = self.display._pixels_address
+            self._repaint()
+
+    def _looking(self) -> bool:
+        return self._watching is not None and self._watching.is_alive()
+
+    def _bar_key(self) -> tuple:
+        return (self.display.get_size(), self.mouse if self.mouse[1] < self.bar_h else None, self.open_menu,
+                self.profile["display_name"] if self.profile else None, len(self.inbox), self._looking(),
+                tuple((j.title, j.done, j.total) for j in self.jobs))
 
     def _draw_bar(self, surf):
         w = surf.get_width()
@@ -1509,7 +1573,7 @@ class App:
         surf.blit(img, img.get_rect(center=self.switcher_rect.center))
         jx = self.switcher_rect.left - self.vs(10)
         n = len(self.inbox)
-        looking = self._watching is not None and self._watching.is_alive()
+        looking = self._looking()
         text = (f"↓ {n} new replay{'s' if n != 1 else ''}" if n
                 else "↓ Looking for replays…" if looking else "↓ Check for new replays")
         img = self.f_sm.render(text, True, (14, 16, 24) if n else DIM_TEXT if looking else TEXT_COL)
@@ -1563,8 +1627,6 @@ class App:
             y += row_h
 
     def _draw_toasts(self, surf):
-        now = pygame.time.get_ticks()
-        self.toasts = [t for t in self.toasts if t[1] > now]
         y = self.bar_h + self.vs(12)
         for text, _, col in self.toasts:
             img = self.f_sm.render(text, True, col)
@@ -1575,32 +1637,75 @@ class App:
             surf.blit(img, img.get_rect(center=r.center))
             y = r.bottom + self.vs(8)
 
-    def frame(self, dt: float):
+    def frame(self, dt: float) -> list[pygame.Rect]:
+        """Advance and draw; returns the parts of the window that were drawn."""
+        self._take_window_surface()
         self._sync_size()
         self._finish_jobs()
         self._take_watch_result()
-        if pygame.time.get_ticks() - self._last_watch >= WATCH_EVERY_MS:
+        now = pygame.time.get_ticks()
+        if now - self._last_watch >= WATCH_EVERY_MS:
             self.check_new_replays()
-        content = self.content_surface()
+        self.toasts = [t for t in self.toasts if t[1] > now]
+        overlays = (self.open_menu, tuple(self.toasts), bool(self.dialogs))
+        if overlays != self._overlays:               # what an overlay covered comes back when it goes
+            self._repaint()
+        self._overlays = overlays
         screen = self.screen
+        # Under a dialog the screen stands still, unless it's a replay playing: it's drawn and shaded once
+        still = bool(self.dialogs) and not (isinstance(screen, Viewer) and screen.playing)
+        if still and self._shaded is not None and self._shaded.get_size() == self.display.get_size() \
+                and self._bar_key() == self._bar_shown:
+            self.display.blit(self._shaded, (0, 0))
+            return self._overlay([self.display.get_rect()])
+        if self.dialogs:
+            self._repaint()                          # the shade needs a fresh picture under it
+        content = self.content_surface()
+        drawn = [self.display.get_rect()]
         if isinstance(screen, Viewer):
             screen.screen, screen.origin = content, (0, self.bar_h)
             screen.frame(dt)
+            if not (self.dialogs or self.toasts or self.open_menu is not None):
+                drawn = [r.move(0, self.bar_h) for r in screen.dirty]
         elif isinstance(screen, ProfileViewer):
             screen.screen = content
             screen.frame(dt)
         elif screen is not None:
             screen.frame(content)
-        self._draw_bar(self.display)
+        key = self._bar_key()
+        if key != self._bar_shown:
+            self._bar_shown = key
+            self._draw_bar(self.display)
+            drawn.append(pygame.Rect(0, 0, self.display.get_width(), self.bar_h))
         if self.dialogs:
             shade = pygame.Surface(self.display.get_size(), pygame.SRCALPHA)
             shade.fill((0, 0, 0, 140))
             self.display.blit(shade, (0, 0))
-            self.dialogs = [d for d in self.dialogs if not d.closed]
-            if self.dialogs:
-                self.dialogs[-1].draw(self, self.display)
+            if still:
+                self._shaded = pygame.Surface(self.display.get_size(), 0, 32, OPAQUE_MASKS)    # no alpha (Wayland)
+                self._shaded.blit(self.display, (0, 0))
+        return self._overlay(drawn)
+
+    def _overlay(self, drawn: list[pygame.Rect]) -> list[pygame.Rect]:
+        """The dialog, menu and messages over the screen."""
+        self.dialogs = [d for d in self.dialogs if not d.closed]
+        if self.dialogs:
+            self.dialogs[-1].draw(self, self.display)
         self._draw_menu(self.display)
         self._draw_toasts(self.display)
+        return drawn
+
+    def _needs_frame(self, events: list) -> bool:
+        """The viewer decides itself what to draw; other screens only change after input or background work."""
+        tick = pygame.time.get_ticks() // IDLE_REDRAW_MS
+        due = tick != self._idle_tick
+        self._idle_tick = tick
+        if due or self.jobs or isinstance(self.screen, Viewer):
+            return True
+        if (isinstance(self.screen, ProfileViewer) and not self.dialogs and self.open_menu is None
+                and all(e.type == pygame.MOUSEMOTION for e in events)):
+            return self.screen.hover_changed or self._bar_key() != self._bar_shown
+        return bool(events)
 
     def run(self, replay: str | None = None, profile_name: str | None = None, mass_add: bool = False,
             at_ms: float | None = None):
@@ -1624,11 +1729,13 @@ class App:
                 Button("Later", lambda: None), Button("Beatmap folders…", self.map_folders_dialog, primary=True)]))
         while self.running:
             dt = self.clock.tick(FPS) / 1000.0
-            for event in pygame.event.get():
+            events = pygame.event.get()
+            for event in events:
                 self.handle_event(event)
                 if not self.running:
                     break
-            if self.running:
-                self.frame(dt)
-                pygame.display.flip()
+            if self.running and self._needs_frame(events):
+                drawn = self.frame(dt)
+                if drawn:
+                    pygame.display.update(drawn)
         self._leave_viewer()
