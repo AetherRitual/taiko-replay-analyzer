@@ -4,6 +4,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import ffmpeg
 from osu_parser import BeatmapInfo
 
 _TIMES = {"General": ("PreviewTime",), "Editor": ("Bookmarks",)}
@@ -62,16 +63,17 @@ def sped_text(raw: str, rate: float) -> str:
 
 def sped_song(path: Path, rate: float) -> bytes:
     """The song file at that speed with its pitch kept, as an mp3. Needs ffmpeg."""
+    program = ffmpeg.find()
+    if program is None:
+        raise OSError("speeding a song up needs ffmpeg, which isn't installed")
     if not path.is_file():
         raise OSError(f"the song file {path.name} isn't there")
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "song.mp3"
         try:
-            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0", "-map_metadata", "-1",
+            subprocess.run([program, "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0", "-map_metadata", "-1",
                             "-af", f"rubberband=tempo={rate}:window=short",      # atempo puts the song up to 14 ms late, this 2–4
-                            "-c:a", "libmp3lame", "-b:a", "192k", str(out)], check=True, capture_output=True)
-        except FileNotFoundError:
-            raise OSError("speeding a song up needs ffmpeg, which isn't installed") from None
+                            "-c:a", "libmp3lame", "-b:a", "192k", str(out)], check=True, capture_output=True, creationflags=ffmpeg.NO_WINDOW)
         except subprocess.CalledProcessError as e:
             raise OSError(f"ffmpeg couldn't speed the song up: {e.stderr.decode(errors='replace').strip()[-200:]}") from None
         return out.read_bytes()

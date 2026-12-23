@@ -40,7 +40,7 @@ def test_record_skips_gimmick_infinite_bpm(fixture_replay, fixture_beatmap):
     mid = fixture_beatmap.hit_objects[len(fixture_beatmap.hit_objects) // 2].time
     gimmick = dataclasses.replace(fixture_beatmap, timing_points=sorted(
         fixture_beatmap.timing_points + [TimingPoint(mid, 1.14515e-319, 4, True)], key=lambda tp: tp.time))
-    rec = store.ProfileManager.build_record(None, fixture_replay, gimmick, analyze(fixture_replay, gimmick))
+    rec = store.ProfileManager.build_record(fixture_replay, gimmick, analyze(fixture_replay, gimmick))
     assert sum(b["total"] for b in rec["bpm_acc"]) > 0                  # the rest still counted
 
 
@@ -134,3 +134,26 @@ def test_data_stored_before_the_deep_analysis_still_loads(tmp_path, monkeypatch,
     loaded = store.load_playstyles()["P"]
     assert loaded.hands is loaded.mistakes is None and loaded.places == ()
     assert loaded.history[0].hands is loaded.history[0].mistakes is None
+
+
+def test_the_shipped_players_are_compared_with_unless_theres_a_profile_of_them(tmp_path, monkeypatch, fixture_replay, fixture_beatmap):
+    monkeypatch.setattr(store, "PLAYSTYLE_DIR", tmp_path / "playstyle")
+    path = tmp_path / "examples.json.gz"
+    monkeypatch.setattr(store, "EXAMPLES_PATH", path)
+    assert store.playstyle_for("Me") == (None, {})                      # without them the app still works
+    runs = [(read_patterns(fixture_replay, fixture_beatmap), 1.0, "a")]
+    made = {name: store.build_playstyle(name, [("a", lambda: runs[0][:2])]) for name in ("Shipped", "Renamed", "Both")}
+    path.write_bytes(store.pack_examples(made.values()))
+    _, peers = store.playstyle_for("Me")
+    assert peers.keys() == made.keys() and store.examples_code() == store.CODE_VERSION
+    shipped = peers["Shipped"]
+    assert shipped.profile == made["Shipped"].profile and shipped.hands == made["Shipped"].hands
+    assert shipped.mistakes == made["Shipped"].mistakes
+    assert {k: (c.n, c.observed) for k, c in shipped.patterns.cells.items()} == \
+           {k: (c.n, c.observed) for k, c in made["Shipped"].patterns.cells.items()}
+    assert not shipped.replay_md5s and not shipped.places               # not what they played
+    mine, _ = store.save_playstyle("both", runs)                        # the user's own data of a shipped player
+    pm = store.ProfileManager()
+    pm.add_alias(pm.create_profile("Me"), "renamed")                    # and the user is one of them
+    _, peers = store.playstyle_for("Me")
+    assert peers.keys() == {"Shipped", "both"} and peers["both"].replay_md5s == mine.replay_md5s

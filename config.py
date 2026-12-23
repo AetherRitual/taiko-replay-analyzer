@@ -1,16 +1,16 @@
-"""Simple key=value config file stored next to the application."""
+"""Simple key=value config file, kept with the user's profiles (docs/app.md §6)."""
 from pathlib import Path
 
 import profile
 
-_CONFIG_PATH = Path(__file__).parent / "config.txt"
+_CONFIG_PATH = profile.data_dir() / "config.txt"
+_OLD_PATH = Path(__file__).parent / "config.txt"      # where it was until 2026-12: read until the first change
 
 _DEFAULTS = {
     "songs_folder": "",
     "lazer_folder": "",
     "last_profile": "",
     "replays_checked": "",
-    "examples_built": "",
     "music_volume": "0.5",
     "hit_volume": "0.3",
     "scroll_speed": "1.5",
@@ -21,12 +21,12 @@ _COMMENTS = {
     "lazer_folder": "Path to osu!lazer's files folder (empty: found automatically)",
     "last_profile": "Profile the app opens with",
     "replays_checked": "New replays in the osu! folders are looked for after this time (seconds since 1970)",
-    "examples_built": "1 once the example players (player profile replays/) have been set up",
     "music_volume": "Replay viewer: song and hitsound volume (0–1), note scroll speed",
 }
 
 
-def _parse(path: Path) -> dict:
+def _parse() -> dict:
+    path = _CONFIG_PATH if _CONFIG_PATH.exists() else _OLD_PATH
     result = {}
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -72,18 +72,19 @@ def _write(data: dict) -> None:
         lines.append("")
     lines += _profile_lines()
     text = "\n".join(lines)
+    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     _CONFIG_PATH.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
 
 
 def get(key: str) -> str:
     """Return config value, or empty string if not set."""
-    data = _parse(_CONFIG_PATH)
+    data = _parse()
     return data.get(key, _DEFAULTS.get(key, ""))
 
 
 def set(key: str, value: str) -> None:
     """Write a single key to the config file, preserving other keys."""
-    data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
+    data = {**_DEFAULTS, **{k: v for k, v in _parse().items() if k in _DEFAULTS}}
     data[key] = value
     _write(data)
 
@@ -104,14 +105,14 @@ def get_float(key: str) -> float:
 
 def update(values: dict[str, str]) -> None:
     """Write several keys at once, preserving the others."""
-    data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
+    data = {**_DEFAULTS, **{k: v for k, v in _parse().items() if k in _DEFAULTS}}
     data.update(values)
     _write(data)
 
 
 def refresh() -> None:
     """Rewrite config.txt to update the profiles list without changing settings."""
-    data = {**_DEFAULTS, **_parse(_CONFIG_PATH)}
+    data = {**_DEFAULTS, **{k: v for k, v in _parse().items() if k in _DEFAULTS}}
     _write(data)
 
 

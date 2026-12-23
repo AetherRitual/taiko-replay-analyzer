@@ -6,6 +6,12 @@ Usage:
     python main.py <replay.osr>    (opens the app with this replay)
     python main.py --help          (the command-line tools)
 """
+import multiprocessing
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()   # the installed app starts itself for each extra process, which ends here: before the imports, to be quick
+
+import ctypes
 import os
 import sys
 import math
@@ -18,15 +24,25 @@ import pygame
 
 from app import App
 from osr_parser import parse_osr
-from osu_parser import parse_osu, find_beatmap_by_md5, detect_songs_folder, detect_lazer_folder
+from osu_install import find_lazer, find_stable
+from osu_parser import parse_osu, find_beatmap_by_md5
 from pattern_reader import read_patterns, DensityBucket
 from classifier import build_profile, label
 from mass_add import is_lazer_folder, load_records, md5_index, osr_paths, player_runs
 from problems import find_replay_problems, find_weak_zones, compare_to_peers
-from profile import ProfileManager, playstyle_for, save_playstyle
+from profile import ProfileManager, data_dir, playstyle_for, save_playstyle
+from version import VERSION
 import config as cfg
 
 WINDOW_CLASS = "taiko-replay-analyzer"
+
+
+def _songs_folder() -> Path | None:
+    """osu!stable's Songs folder: the one in the settings, else the one found."""
+    if (folder := cfg.get_songs_folder()) is not None:
+        return folder
+    stable = find_stable()
+    return stable.songs if stable is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +75,7 @@ def _cmd_dump_patterns(args) -> None:
     else:
         songs_folder = (
             Path(args.songs) if args.songs
-            else cfg.get_songs_folder() or detect_songs_folder() or detect_lazer_folder()
+            else _songs_folder() or find_lazer()
         )
         if not songs_folder or not songs_folder.exists():
             print("Error: beatmap not found. Provide --osu or --songs.", file=sys.stderr)
@@ -142,7 +158,7 @@ def _fmt_rate(x: float | None) -> str:
 
 
 def _beatmap_index(args) -> dict[str, Path]:
-    songs_folder = Path(args.songs) if args.songs else cfg.get_songs_folder() or detect_songs_folder()
+    songs_folder = Path(args.songs) if args.songs else _songs_folder()
     if not songs_folder or not songs_folder.exists():
         print("Error: Songs folder not found. Provide --songs.", file=sys.stderr)
         sys.exit(1)
@@ -412,10 +428,11 @@ def main():
     # can place it (the author's Hyprland puts it on workspace 15)
     for var in ("SDL_VIDEO_WAYLAND_WMCLASS", "SDL_VIDEO_X11_WMCLASS", "SDL_APP_ID"):
         os.environ.setdefault(var, WINDOW_CLASS)
+    os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")     # sharp on a scaled Windows screen
     pygame.init()
     pygame.mixer.pre_init(44100, -16, 2, 512)
     pygame.mixer.init()
-    screen = pygame.display.set_mode((1920, 1080), pygame.RESIZABLE | pygame.DOUBLEBUF)
+    screen = pygame.display.set_mode(_window_size(), pygame.RESIZABLE | pygame.DOUBLEBUF)
     pygame.display.set_caption("Taiko Replay Analyzer")
     songs_folder = lazer_folder = None
     if not args.portable:
@@ -425,8 +442,8 @@ def main():
                 lazer_folder = given
             else:
                 songs_folder = given
-        songs_folder = songs_folder or cfg.get_songs_folder() or detect_songs_folder()
-        lazer_folder = lazer_folder or cfg.get_lazer_folder() or detect_lazer_folder()
+        songs_folder = songs_folder or _songs_folder()
+        lazer_folder = lazer_folder or cfg.get_lazer_folder() or find_lazer()
     try:
         App(screen, songs_folder, lazer_folder).run(replay=args.replay, profile_name=args.profile or None,
                                                     mass_add=args.mass_add, at_ms=args.at)
@@ -437,17 +454,26 @@ def main():
         pygame.quit()
 
 
-CRASH_LOG = Path(__file__).parent / "crash.log"
+def _window_size() -> tuple[int, int]:
+    """1920×1080, or 90% of a screen that's no bigger than that."""
+    w, h = pygame.display.get_desktop_sizes()[0]
+    return (1920, 1080) if w > 1920 and h > 1080 else (int(w * 0.9), int(h * 0.9))
+
+
+CRASH_LOG = data_dir() / "crash.log"
 
 
 def _write_crash_log() -> None:
-    """The error and where it happened, in crash.log next to the app, to send along with a bug report."""
+    """The error and where it happened, in crash.log with the user's data, to send along with a bug report."""
+    CRASH_LOG.parent.mkdir(parents=True, exist_ok=True)
     with CRASH_LOG.open("a", encoding="utf-8") as f:
-        f.write(f"\n=== {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  Python {sys.version.split()[0]}  "
+        f.write(f"\n=== {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  version {VERSION}  Python {sys.version.split()[0]}  "
                 f"pygame {pygame.version.ver}  {sys.platform}\n")
         traceback.print_exc(file=f)
-    print(f"\nThe app crashed. The details are saved in {CRASH_LOG}: please send that file with a bug report.",
-          file=sys.stderr)
+    text = f"The app crashed. The details are saved in {CRASH_LOG}: please send that file with a bug report."
+    print(f"\n{text}", file=sys.stderr)
+    if getattr(sys, "frozen", False):        # the installed app has no console to say it in
+        ctypes.windll.user32.MessageBoxW(None, text, "Taiko Replay Analyzer", 0x10)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Player profile system — stores per-player replay stats across sessions."""
+import gzip
 import hashlib
 import json
 import math
@@ -7,6 +8,7 @@ import sqlite3
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import datetime
 import sys
 from collections.abc import Callable, Iterable, Sequence
@@ -44,6 +46,12 @@ MAX_CHART_BPM = 500
 # Playstyle profiles (spec §4/§5): one JSON per player, built from a batch of replays.
 # Kept apart from PROFILE_DIR so peers don't need an app profile.
 PLAYSTYLE_DIR = PROFILE_DIR.parent / "playstyle"
+
+
+def data_dir() -> Path:
+    """Everything the app keeps for its user (docs/app.md §6)."""
+    return PROFILE_DIR.parent
+
 
 
 _SCHEMA = """
@@ -177,6 +185,16 @@ class ProfileManager:
         with self._db() as con:
             return {m for (m,) in con.execute("SELECT replay_md5 FROM replays")}
 
+    def saved_replays(self) -> set[tuple[str, str]]:
+        """Every (profile name, replay MD5)."""
+        with self._db() as con:
+            return set(con.execute("SELECT profile, replay_md5 FROM replays"))
+
+    def usernames(self) -> dict[str, str]:
+        """Every username that has a profile, in lower case → the profile's name."""
+        with self._db() as con:
+            return {alias.lower(): name for alias, name in con.execute("SELECT alias, profile FROM aliases")}
+
     # ------------------------------------------------------------------
     # Create / modify
     # ------------------------------------------------------------------
@@ -207,16 +225,18 @@ class ProfileManager:
 
     def add_replay(self, profile: dict, record: dict) -> bool:
         """Save record to the profile; False if it's already there (by replay_md5)."""
-        with self._db() as con:
-            cur = con.execute("INSERT OR IGNORE INTO replays VALUES (?, ?, ?, ?)",
-                              (profile["display_name"], record.get("replay_md5", ""), record.get("date", ""),
-                               json.dumps(record)))
-        added = cur.rowcount == 1
+        added = self.add_replays([(profile["display_name"], record)]) == 1
         if added:
             if "replays" in profile:
                 profile["replays"].append(record)
             profile["replay_count"] = profile.get("replay_count", 0) + 1
         return added
+
+    def add_replays(self, records: Iterable[tuple[str, dict]]) -> int:
+        """Save (profile name, record) pairs in one go; how many weren't there yet."""
+        with self._db() as con:
+            return con.executemany("INSERT OR IGNORE INTO replays VALUES (?, ?, ?, ?)", [
+                (name, r.get("replay_md5", ""), r.get("date", ""), json.dumps(r)) for name, r in records]).rowcount
 
     def remove_replay(self, profile: dict, replay_md5: str) -> bool:
         """Take a replay out of the profile (the .osr file stays); False if it wasn't there."""
@@ -234,7 +254,8 @@ class ProfileManager:
     # Build a replay record from parsed objects
     # ------------------------------------------------------------------
 
-    def build_record(self, replay, beatmap, analysis,
+    @staticmethod
+    def build_record(replay, beatmap, analysis,
                      osr_path=None, osu_path=None) -> dict:
         mod_rate = replay.mod_rate   # 1.5 for DT, 0.75 for HT, 1.0 otherwise
 
@@ -404,9 +425,11 @@ def _playstyle_path(player: str) -> Path:
 
 def _code_version() -> str:
     """Fingerprint of the analysis code: summaries made by other code are made again."""
+    if getattr(sys, "frozen", False):        # the installed app has no source files: written when it was built (windows/)
+        return (Path(__file__).parent / "code_version.txt").read_text().strip()
     h = hashlib.sha1()
     for mod in (analyzer, classifier, deep_stats, explain, hands, osr_parser, osu_parser, pattern_reader, pattern_stats, presses):
-        h.update(Path(mod.__file__).read_bytes())
+        h.update(Path(mod.__file__).read_bytes().replace(b"\r\n", b"\n"))      # the same on Windows
     return h.hexdigest()[:16]
 
 
@@ -425,6 +448,11 @@ class ReplaySummary:
     def of(cls, records: list[NoteRecord], mod_rate: float, extra: Sequence[ExtraPress] = ()) -> "ReplaySummary":
         return cls(ProfileCounts().add_replay(records, mod_rate), PatternCounts().add_replay(records, mod_rate),
                    HandCounts().add_replay(records, mod_rate), PlayMistakes.of(records, mod_rate, extra))
+
+    def packed(self) -> bytes:
+        """As it's kept in the SummaryCache."""
+        return zlib.compress(json.dumps({"counts": self.counts.to_dict(), "patterns": self.patterns.to_dict(),
+                                         "hands": self.hands.to_dict(), "mistakes": self.mistakes.to_list()}).encode())
 
 
 class SummaryCache:
@@ -464,12 +492,13 @@ class SummaryCache:
         return done & set(replay_md5s)
 
     def put(self, replay_md5: str, summary: ReplaySummary) -> None:
-        data = zlib.compress(json.dumps({"counts": summary.counts.to_dict(),
-                                         "patterns": summary.patterns.to_dict(),
-                                         "hands": summary.hands.to_dict(),
-                                         "mistakes": summary.mistakes.to_list()}).encode())
+        self.put_packed([(replay_md5, summary.packed())])
+
+    def put_packed(self, summaries: Iterable[tuple[str, bytes]]) -> None:
+        """Keep many (replay MD5, ReplaySummary.packed()) in one go."""
         with self._db() as con:
-            con.execute("INSERT OR REPLACE INTO summaries VALUES (?, ?, ?)", (replay_md5, CODE_VERSION, data))
+            con.executemany("INSERT OR REPLACE INTO summaries VALUES (?, ?, ?)",
+                            [(md5, CODE_VERSION, data) for md5, data in summaries])
 
 
 def playstyle_items(records: list[dict]) -> list:
@@ -521,6 +550,21 @@ def save_playstyle_from(
     dates: dict[str, str] | None = None,
     maps: dict[str, str] | None = None,
 ) -> tuple[StoredPlaystyle, Path]:
+    """build_playstyle, and store it."""
+    stored = build_playstyle(player, replays, progress, dates, maps)
+    PLAYSTYLE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _playstyle_path(player)
+    path.write_text(json.dumps(_stored_to_dict(stored), separators=(",", ":")), encoding="utf-8")
+    return stored, path
+
+
+def build_playstyle(
+    player: str,
+    replays: list[tuple[str, Callable[[], tuple | None]]],
+    progress: Callable[[int, int], None] | None = None,
+    dates: dict[str, str] | None = None,
+    maps: dict[str, str] | None = None,
+) -> StoredPlaystyle:
     """
     save_playstyle from replay MD5s and loaders: (md5, load), where load() reads
     the replay as (records, mod_rate, extra presses), or None if it can't. A replay summarised
@@ -564,7 +608,7 @@ def save_playstyle_from(
     profile = total.profile()
     # Off-style needs the finished profile: a second, cheap pass over the summaries
     off = {md5 for md5 in styles if off_style(cache.get(md5).counts.profile(), profile) is not None}
-    stored = StoredPlaystyle(
+    return StoredPlaystyle(
         player        = player,
         built         = datetime.date.today().isoformat(),
         replay_styles = styles,
@@ -579,9 +623,10 @@ def save_playstyle_from(
         mistakes      = mistakes,
         places        = tuple(places),
     )
-    PLAYSTYLE_DIR.mkdir(parents=True, exist_ok=True)
-    path = _playstyle_path(player)
-    path.write_text(json.dumps({
+
+
+def _stored_to_dict(stored: StoredPlaystyle) -> dict:
+    return {
         "player":        stored.player,
         "built":         stored.built,
         "replay_styles": dict(sorted(stored.replay_styles.items())),
@@ -594,8 +639,23 @@ def save_playstyle_from(
         "hands":         stored.hands.to_dict(),
         "mistakes":      stored.mistakes.to_dict(),
         "places":        [p.to_list() for p in stored.places],
-    }, separators=(",", ":")), encoding="utf-8")
-    return stored, path
+    }
+
+
+def _stored_from_dict(d: dict) -> StoredPlaystyle:
+    return StoredPlaystyle(
+        d["player"], d["built"], d["replay_styles"], profile_from_dict(d["profile"]),
+        stats_from_dict(d["patterns"]) if "patterns" in d else None,
+        frozenset(d["off_style"]),
+        tuple(PeriodStats(h["period"], h["replays"], profile_from_dict(h["profile"]),
+                          stats_from_dict(h["patterns"]),
+                          HandCounts.from_dict(h["hands"]) if "hands" in h else None,
+                          MistakeStats.from_dict(h["mistakes"]) if "mistakes" in h else None)
+              for h in d.get("history", [])),
+        HandCounts.from_dict(d["hands"]) if "hands" in d else None,
+        MistakeStats.from_dict(d["mistakes"]) if "mistakes" in d else None,
+        tuple(Place.from_list(p) for p in d.get("places", [])),
+    )
 
 
 _playstyles_read: dict[Path, tuple[tuple, StoredPlaystyle]] = {}   # file → (its time and size, what it holds)
@@ -611,36 +671,56 @@ def load_playstyles() -> dict[str, StoredPlaystyle]:
             if stamp == (st.st_mtime_ns, st.st_size):
                 out[stored.player] = stored
                 continue
-            d = json.loads(path.read_text(encoding="utf-8"))
-            out[d["player"]] = StoredPlaystyle(
-                d["player"], d["built"], d["replay_styles"], profile_from_dict(d["profile"]),
-                stats_from_dict(d["patterns"]) if "patterns" in d else None,
-                frozenset(d["off_style"]),
-                tuple(PeriodStats(h["period"], h["replays"], profile_from_dict(h["profile"]),
-                                  stats_from_dict(h["patterns"]),
-                                  HandCounts.from_dict(h["hands"]) if "hands" in h else None,
-                                  MistakeStats.from_dict(h["mistakes"]) if "mistakes" in h else None)
-                      for h in d.get("history", [])),
-                HandCounts.from_dict(d["hands"]) if "hands" in d else None,
-                MistakeStats.from_dict(d["mistakes"]) if "mistakes" in d else None,
-                tuple(Place.from_list(p) for p in d.get("places", [])),
-            )
-            _playstyles_read[path] = ((st.st_mtime_ns, st.st_size), out[d["player"]])
+            stored = _stored_from_dict(json.loads(path.read_text(encoding="utf-8")))
+            out[stored.player] = stored
+            _playstyles_read[path] = ((st.st_mtime_ns, st.st_size), stored)
         except (OSError, ValueError, KeyError):
             continue
     return out
+
+
+EXAMPLES_PATH = Path(__file__).parent / "examples.json.gz"   # the players to compare with — docs/app.md §5
+
+
+def pack_examples(players: Iterable[StoredPlaystyle]) -> bytes:
+    """What examples.py ships of the example players: only what others are compared with."""
+    out = []
+    for p in players:
+        d = _stored_to_dict(p)
+        out.append(d | {"replay_styles": {}, "off_style": [], "history": [], "places": [],
+                        "patterns": stats_to_dict(p.patterns, hands=False)})
+    return gzip.compress(json.dumps({"code": CODE_VERSION, "players": out}, separators=(",", ":")).encode(), mtime=0)
+
+
+@lru_cache(1)
+def _read_examples(path: Path) -> tuple[str, dict[str, StoredPlaystyle]]:
+    d = json.loads(gzip.decompress(path.read_bytes()))
+    return d["code"], {p["player"]: _stored_from_dict(p) for p in d["players"]}
+
+
+def example_players() -> dict[str, StoredPlaystyle]:
+    """The example players shipped with the app, by name."""
+    return _read_examples(EXAMPLES_PATH)[1] if EXAMPLES_PATH.exists() else {}
+
+
+def examples_code() -> str:
+    """The CODE_VERSION the shipped example players were made with."""
+    return _read_examples(EXAMPLES_PATH)[0]
 
 
 def playstyle_for(player_name: str) -> tuple[StoredPlaystyle | None, dict[str, StoredPlaystyle]]:
     """
     (the player's stored playstyle or None, every other player's) — the player is
     matched by any alias of their app profile, so renamed accounts still resolve.
+    The others are the example players, and any other profile with stored data.
     """
     app = ProfileManager().find_profile(player_name, with_replays=False)
     aliases = {a.lower() for a in (app["aliases"] if app else [player_name])}
     stored = load_playstyles()
     own = next((e for name, e in stored.items() if name.lower() in aliases), None)
+    here = aliases | {name.lower() for name in stored}
     peers = {name: e for name, e in stored.items() if name.lower() not in aliases}
+    peers |= {name: e for name, e in example_players().items() if name.lower() not in here}
     return own, peers
 
 

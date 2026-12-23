@@ -3,6 +3,7 @@ import os
 import shutil
 import time
 import zipfile
+from types import SimpleNamespace
 from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -12,13 +13,15 @@ import pygame
 import pytest
 
 import app as app_shell
+import ffmpeg
 from analyzer import ProblemSection
 import config as cfg
 import main
 import osu_parser
+from osr_parser import parse_osr
 from explain import explain
 import profile as store
-from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, NightmareDialog, ProgressDialog
+from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, NightmareDialog, PlayersDialog, ProgressDialog
 from compare_view import CompareScreen
 from nightmare import KINDS
 from pattern_reader import read_patterns
@@ -45,7 +48,6 @@ def app(screen, tmp_path, monkeypatch):
     songs = tmp_path / "Songs"
     songs.mkdir()
     shutil.copy(FIXTURES / "map.osu", songs / "map.osu")
-    monkeypatch.setattr(app_shell, "CORPUS", tmp_path / "examples")     # none unless a test makes them
     a = App(screen, songs)
     a.show_home()
     return a
@@ -539,29 +541,6 @@ def test_a_crash_is_written_to_the_crash_log(tmp_path, monkeypatch, capsys):
 
 
 
-def test_example_players_are_set_up_once_on_first_launch(app, tmp_path):
-    player = tmp_path / "examples" / "some player"
-    player.mkdir(parents=True)
-    shutil.copy(FIXTURES / "replay.osr", player / "a.osr")
-    app._first_launch_examples()
-    assert app.jobs and not app.dialogs                    # quietly, in the background
-    _settle(app)
-    profiles = app.pm.list_profiles()
-    assert [p["replay_count"] for p in profiles] == [1]
-    assert profiles[0]["display_name"] in store.load_playstyles()
-    assert cfg.get("examples_built") == "1"
-    app._first_launch_examples()                           # only once
-    assert not app.jobs
-
-
-def test_example_players_wait_for_a_songs_folder(app, tmp_path):
-    (tmp_path / "examples" / "p").mkdir(parents=True)
-    app.songs_folder = None
-    app._first_launch_examples()
-    assert not app.jobs and cfg.get("examples_built") == ""
-
-
-
 def test_the_check_button_looks_for_replays_and_says_when_there_are_none(app, tmp_path, monkeypatch):
     folder = tmp_path / "Replays"
     folder.mkdir()
@@ -584,7 +563,7 @@ def test_beatmap_folders_can_be_stable_lazer_or_both(app, tmp_path):
     _click(app, _button(app.dialogs[-1], "osu!lazer").rect)
     app.dialogs[-1].field.value = str(app.songs_folder)       # a stable folder where lazer's goes
     _key(app, pygame.K_RETURN)
-    assert app.dialogs[-1].title == "That doesn't look right" and app.lazer_folder is None
+    assert app.dialogs[-1].title == "That isn't osu!lazer's folder" and app.lazer_folder is None
     app.dialogs.clear()
     app._folder_dialog("lazer", None)
     app.dialogs[-1].field.value = str(lazer)
@@ -641,3 +620,183 @@ def test_the_deep_analysis_uses_the_other_plays_of_the_map(app, monkeypatch):
     real = explain
     assert app.loaded.deep().summary == ("No misses.",)
     assert len(given["others"]) == 1      # not this play itself, nor the one without a file
+
+
+# ---------------------------------------------------------------------------
+# The first launch and the replays osu! keeps — docs/app.md §2, §4
+# ---------------------------------------------------------------------------
+
+PLAYER = parse_osr(str(FIXTURES / "replay.osr")).player_name
+
+
+def _keep(app, *names) -> Path:
+    """Put fixture replays where osu!stable keeps those of local scores."""
+    store_folder = app.songs_folder.parent / "Data" / "r"
+    store_folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copy(FIXTURES / name, store_folder / name)
+    return store_folder
+
+
+def _press(app, label):
+    app.frame(0.01)
+    _click(app, _button(app.dialogs[-1], label).rect)
+
+
+def _start(app):
+    """What run() does before its loop."""
+    app.running = False
+    app.run()
+
+
+def test_the_first_launch_goes_from_osus_folder_to_a_finished_profile(app, monkeypatch):
+    monkeypatch.setattr(app_shell, "signed_in", lambda songs, lazer: [PLAYER.upper()])
+    kept = _keep(app, "replay.osr", "replay2.osr")
+    before = {p.name: p.read_bytes() for p in kept.iterdir()}
+    _start(app)
+    assert app.dialogs[-1].title == "Welcome" and str(app.songs_folder) in " ".join(t for t, _ in app.dialogs[-1].lines)
+    _press(app, "Get my replays")
+    _settle(app)
+    ask = app.dialogs[-1]
+    assert isinstance(ask, PlayersDialog) and ask.ticked == {PLAYER} and len(ask.found) == 2      # who osu! is signed in as
+    n = dict(ask.found)[PLAYER]
+    _press(app, f"Get {n} replay")
+    _settle(app)
+    profile = app.pm.find_profile(PLAYER)
+    assert isinstance(app.screen, ProfileViewer) and app.profile["display_name"] == PLAYER
+    assert len(profile["replays"]) == n and app.dialogs[-1].lines[0][0].startswith(f"{n} replay")
+    assert store.load_playstyles()[PLAYER].replay_md5s == {r["replay_md5"] for r in profile["replays"]}    # built too
+    for r in profile["replays"]:                                                # the app's own copy, not osu!'s
+        assert Path(r["osr_path"]).is_relative_to(store.data_dir() / "replays") and Path(r["osr_path"]).exists()
+    assert {p.name: p.read_bytes() for p in kept.iterdir()} == before           # osu!'s are untouched
+    app.dialogs.clear()
+    _start(app)
+    assert not app.dialogs                                                      # no welcome the second time
+
+
+def test_getting_them_again_adds_only_what_is_new(app):
+    _keep(app, "replay.osr")
+    app.get_replays()
+    _settle(app)
+    _press(app, "Get 1 replay")
+    _settle(app)
+    app.dialogs.clear()
+    app.get_replays()
+    _settle(app)
+    assert app.dialogs[-1].ticked == {PLAYER}                                   # the open profile's name
+    _press(app, "Get 1 replay")
+    _settle(app)
+    assert app.dialogs[-1].lines[0][0].startswith("No new replays") and app.pm.find_profile(PLAYER)["replay_count"] == 1
+
+
+def test_someone_who_changed_their_name_gets_one_profile(app, monkeypatch):
+    kept = [app_shell.KeptReplay(FIXTURES / "replay.osr", PLAYER, "", "a"), app_shell.KeptReplay(FIXTURES / "none", "Old", "", "b")]
+    monkeypatch.setattr(app_shell, "signed_in", lambda songs, lazer: [PLAYER.upper()])
+    app._get_replays_of(["Old", PLAYER], kept)
+    _settle(app)
+    [profile] = app.pm.list_profiles()
+    assert profile["display_name"] == PLAYER and "Old" in profile["aliases"] and profile["replay_count"] == 1
+
+
+def test_replays_without_their_maps_leave_no_empty_profile(app):
+    _keep(app, "replay.osr")
+    (app.songs_folder / "map.osu").unlink()
+    app.get_replays()
+    _settle(app)
+    _press(app, "Get 1 replay")
+    _settle(app)
+    assert app.pm.list_profiles() == [] and isinstance(app.screen, HomeScreen)
+    assert any("maps aren't in your beatmaps" in t for t, _ in app.dialogs[-1].lines)
+
+
+def test_nothing_is_got_without_a_name_ticked(app):
+    _keep(app, "replay.osr")
+    app.get_replays()
+    _settle(app)
+    ask = app.dialogs[-1]
+    app.frame(0.01)
+    _click(app, ask.rects[0][0])
+    assert not ask.ticked
+    _key(app, pygame.K_RETURN)
+    assert app.dialogs[-1] is ask and not app.jobs
+    _key(app, pygame.K_SPACE)
+    assert ask.ticked == {PLAYER}
+
+
+def test_osu_can_be_pointed_at_when_it_isnt_found(app, tmp_path):
+    songs, app.songs_folder = app.songs_folder, None
+    _start(app)
+    _press(app, "Find osu!")
+    app.dialogs[-1].field.value = str(tmp_path / "Documents")
+    _key(app, pygame.K_RETURN)
+    assert app.dialogs[-1].title == "That isn't osu!'s folder" and not app.map_folders
+    app.dialogs.clear()
+    _start(app)
+    _press(app, "Find osu!")
+    app.dialogs[-1].field.value = str(songs.parent)                             # osu!'s own folder: Songs is found in it
+    _key(app, pygame.K_RETURN)
+    assert app.songs_folder == songs and cfg.get("songs_folder") == str(songs)
+    _settle(app)                                                                # and it goes on by itself
+    assert app.dialogs[-1].title == "No replays found"
+
+
+def test_new_plays_show_up_without_saving_them(app):
+    _keep(app)
+    app.pm.create_profile(PLAYER)
+    app.check_new_replays(wait=True)                                            # the checkpoint
+    cfg.set("replays_checked", str(time.time() - 100))
+    _keep(app, "replay.osr")
+    os.utime(app.songs_folder.parent / "Data" / "r" / "replay.osr", None)
+    (app.songs_folder.parent / "Replays").mkdir()
+    app.check_new_replays(wait=True)
+    assert [r.player_name for _, r in app.inbox] == [PLAYER]
+    app.inbox_dialog()
+    _press(app, "Add all")
+    _settle(app)
+    [record] = app.pm.find_profile(PLAYER)["replays"]
+    assert Path(record["osr_path"]).is_relative_to(store.data_dir() / "replays")
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (900, 600)])
+def test_message_boxes_show_all_their_text(app, size, monkeypatch):
+    monkeypatch.setattr(app, "display", pygame.Surface(size))
+    app._sync_size()
+    for show in (app.welcome_dialog, app.shortcuts_dialog):
+        show()
+        d = app.dialogs[-1]
+        shown = d._wrapped(app)
+        assert "".join(t for t, _ in shown).replace(" ", "") == "".join(t for t, _ in d.lines).replace(" ", "")
+        assert all(app.f_sm.size(t)[0] <= d.body_width(app) for t, _ in shown)
+
+
+@pytest.mark.parametrize("can_fetch", [True, False])
+def test_a_sped_up_song_asks_for_ffmpeg_first(app, can_fetch, monkeypatch):
+    have = []
+    monkeypatch.setattr(ffmpeg, "find", lambda: have[0] if have else None)
+    monkeypatch.setattr(ffmpeg, "fetch", lambda progress: have.append("ffmpeg.exe"))
+    monkeypatch.setattr(ffmpeg, "CAN_FETCH", can_fetch)
+    monkeypatch.setattr(app_shell, "save_map", lambda m: SimpleNamespace(path=Path("x.osz")))
+    folder = app.songs_folder / "song"
+    m = SimpleNamespace(name="Fast", backbone=SimpleNamespace(rate=1.3, path=folder / "a.osu"))
+    said = []
+    app.make_nightmare(m, said.append)
+    assert "needs ffmpeg" in said[-1] and app.dialogs[-1].title == "ffmpeg needed"
+    if can_fetch:
+        _press(app, "Download it")
+        _settle(app)                                                            # the download, then the map
+        assert said[-1].startswith("[Fast] is made")
+
+
+def test_settings_from_next_to_the_app_are_kept(tmp_path):
+    cfg._OLD_PATH.parent.mkdir()
+    cfg._OLD_PATH.write_text("songs_folder = /maps\nexamples_built = 1\n")
+    assert cfg.get("songs_folder") == "/maps"
+    cfg.set("hit_volume", "0.2")
+    text = cfg._CONFIG_PATH.read_text()
+    assert "songs_folder = /maps" in text and "hit_volume = 0.2" in text and "examples_built" not in text
+
+
+@pytest.mark.parametrize("desktop, window", [((2560, 1440), (1920, 1080)), ((1920, 1080), (1728, 972)), ((1366, 768), (1229, 691))])
+def test_the_window_fits_the_screen(desktop, window, monkeypatch):
+    monkeypatch.setattr(pygame.display, "get_desktop_sizes", lambda: [desktop])
+    assert main._window_size() == window

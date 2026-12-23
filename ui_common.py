@@ -37,6 +37,23 @@ def sysfont(name_pref: list, size: int, bold: bool = False) -> CachedFont:
     return CachedFont(pygame.font.Font(None, size))
 
 
+def wrap(text: str, width: int, font) -> list[str]:
+    """The text in lines no wider than width. A word that's wider by itself (a path) is broken anywhere."""
+    lines, line = [], ""
+    for word in text.split(" "):
+        while word and font.size(word)[0] > width:
+            n = next((n for n in range(len(word) - 1, 1, -1) if font.size(word[:n])[0] <= width), 1)
+            lines += [line, word[:n]] if line else [word[:n]]
+            line, word = "", word[n:]
+        longer = f"{line} {word}" if line else word
+        if line and font.size(longer)[0] > width:
+            lines.append(line)
+            line = word
+        else:
+            line = longer
+    return lines + [line] if line else lines
+
+
 def draw_colour_pattern(surf, key: str, x: int, cy: int, r: int,
                         don_col, kat_col, ring_col, start_col) -> int:
     """

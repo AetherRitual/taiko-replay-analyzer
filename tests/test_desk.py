@@ -100,5 +100,5 @@ def test_watch_starts_the_app_at_the_issue(monkeypatch, capsys):
     monkeypatch.setattr(desk.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
     code, out = _run(capsys, "watch", "/r/x.osr", "--at", 1234)
     [(cmd, kw)] = started
-    assert code == 0 and cmd[1:] == [str(desk.ROOT / "main.py"), "/r/x.osr", "--at", "1234.0"]
+    assert code == 0 and cmd[1:] == [str(desk.ROOT / "main.py"), str(Path("/r/x.osr")), "--at", "1234.0"]
     assert kw["start_new_session"]

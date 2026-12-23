@@ -19,7 +19,9 @@ def _isolated_user_data(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("user-data")
     monkeypatch.setattr(store, "PROFILE_DIR", home / "profiles")
     monkeypatch.setattr(store, "PLAYSTYLE_DIR", home / "playstyle")
+    monkeypatch.setattr(store, "EXAMPLES_PATH", home / "examples.json.gz")     # none unless a test makes them
     monkeypatch.setattr(cfg, "_CONFIG_PATH", home / "config.txt")
+    monkeypatch.setattr(cfg, "_OLD_PATH", home / "old" / "config.txt")
     monkeypatch.setattr(osu_parser, "_CACHE_PATH", home / "beatmap_cache.json")
     monkeypatch.setattr(practice, "_osu_running", lambda: False)   # nor sends maps to a running osu!
 

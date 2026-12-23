@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
+import webbrowser
 import zipfile
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,28 +27,34 @@ except ImportError:
     tkinter = None
 
 import config as cfg
+import ffmpeg
 from analyzer import analyze, analyze_portable
 from classifier import label as playstyle_label
 from compare_view import CompareScreen
 from explain import OTHER_PLAYS, DeepAnalysis, explain
-from mass_add import BeatmapIndex, is_lazer_folder
+from mass_add import BeatmapIndex, read_replays
 from mapping import Library, build_library
 from nightmare import (KINDS, LEVELS, OFF, TESTS, Mapper, NightmareMap, Song, Weakness, backbones, list_songs, main_bpm, save_map, song_levels,
                        speed_tests, star_levels, test_rates, usual_stars)
 from osr_header import read_osr_header
 from osr_parser import parse_osr
-from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
+from osu_install import find_lazer, find_stable, recognise, signed_in
+from osu_parser import NullBeatmap, parse_osu
+from osu_replays import (KeptReplay, copies_folder, copy_replay, is_osus_copy, kept_replays, new_in_store, new_replays, players,
+                         saved_folders)
 from pattern_reader import extra_presses, read_patterns
 from pattern_stats import Breakdown, replay_patterns
 from practice import CONTEXT_S, TOOL_TAG, can_practice, import_into_osu, wait_for_import, write_practice_diff
 from problems import replay_playstyle
-from profile import (PROFILE_DIR, ProfileManager, ReplaySummary, SummaryCache, buildable_md5s, load_playstyles,
+from profile import (ProfileManager, SummaryCache, buildable_md5s, data_dir, load_playstyles,
                      playstyle_for, playstyle_items, save_playstyle_from)
 from profile_viewer import (ACCENT, BG, DIM_TEXT, GOLD, H300_COL, LINE_COL, MISS_COL, PANEL_BG,
                             TEXT_COL, ProfileViewer)
-from ui_common import FONT_PREF, sysfont
+from ui_common import FONT_PREF, sysfont, wrap
+from version import VERSION
 from viewer import OPAQUE_MASKS, Viewer
 
+WEBSITE = "https://github.com/AetherRitual/taiko-replay-analyzer"
 BASE_W, BASE_H = 1920, 1080
 BAR_H = 34                       # top bar height, virtual px
 FPS = 300                       # the cap: the author's fastest monitor; only what changed is drawn
@@ -53,8 +63,8 @@ IDLE_REDRAW_MS = 500            # screens that don't move are redrawn this often
 REPAINT_EVENTS = {pygame.VIDEOEXPOSE, pygame.VIDEORESIZE, pygame.WINDOWEXPOSED, pygame.WINDOWSHOWN,
                   pygame.WINDOWRESTORED, pygame.WINDOWSIZECHANGED, pygame.WINDOWDISPLAYCHANGED}
 TOAST_MS = 4000
+SAVE_EVERY = 50                  # replays saved to a profile at once
 WATCH_EVERY_MS = 30_000          # how often the osu! replay folders are checked for new replays
-CORPUS = Path(__file__).parent / "player profile replays"   # the comparison players' replays
 BAR_BG = (16, 18, 28)
 MENU_BG = (26, 29, 44)
 HOVER_BG = (40, 46, 72)
@@ -142,78 +152,93 @@ def find_map(md5: str, folders: list[Path], index: dict[str, Path] | None = None
     return BeatmapIndex().find(folders, md5, progress) if folders else None
 
 
-def import_replay(path: Path, folders: list[Path], index: dict[str, Path] | None, pm: ProfileManager,
-                  cache: SummaryCache) -> tuple[str, str]:
+def import_replays(paths: list[Path], songs: Path | None, lazer: Path | None,
+                   progress: Callable[[int, int, str], None] = lambda d, t, s: None) -> dict[str, Counter]:
     """
-    Save one replay to its player's profile (made if needed) and summarise it for
-    the playstyle data, reading it once. Returns (player, "added" | "skipped" |
-    "errors"); "errors" for an unreadable file, another game mode or a missing map.
+    Save replays to their players' profiles (made if needed), and summarise them for the
+    playstyle data. osu!'s own copies are copied first (docs/app.md §4). Returns for each
+    player how many were "added", there already ("skipped"), without a map ("no map"), or
+    damaged or of another game mode ("errors").
     """
+    pm, cache = ProfileManager(), SummaryCache()
+    index = BeatmapIndex().all([f for f in (songs, lazer) if f is not None],
+                               lambda d, t: progress(d, t, "Indexing your beatmaps…"))
+    stats: dict[str, Counter] = defaultdict(Counter)
+    profiles, seen = pm.usernames(), pm.saved_replays()
+    todo = []
+    for path in paths:
+        try:
+            replay = read_osr_header(path)
+        except Exception:
+            stats["?"]["errors"] += 1
+            continue
+        player = replay.player_name
+        key = profiles.get(player.lower(), player), replay.replay_md5
+        osu_path = index.get(replay.beatmap_md5)
+        if replay.mode != 1:
+            stats[player]["errors"] += 1
+        elif key in seen:
+            stats[player]["skipped"] += 1
+        elif osu_path is None:
+            stats[player]["no map"] += 1
+        else:
+            seen.add(key)
+            todo.append((path, osu_path, player))
+
+    ready: list[tuple[str, dict]] = []
+    summaries: list[tuple[str, bytes]] = []
+
+    def save():
+        cache.put_packed(summaries)
+        pm.add_replays(ready)
+        ready.clear()
+        summaries.clear()
+
     try:
-        replay = parse_osr(str(path))
-    except Exception:
-        return "?", "errors"
-    if replay.mode != 1:
-        return replay.player_name, "errors"
-    osu = find_map(replay.beatmap_md5, folders, index)
-    if osu is None:
-        return replay.player_name, "errors"
-    beatmap = parse_osu(osu)
-    profile = pm.find_profile(replay.player_name, with_replays=False) or pm.create_profile(replay.player_name)
-    record = pm.build_record(replay, beatmap, analyze(replay, beatmap), osr_path=path, osu_path=osu)
-    if not pm.add_replay(profile, record):
-        return replay.player_name, "skipped"
-    if not cache.has([replay.replay_md5]):
-        cache.put(replay.replay_md5, ReplaySummary.of(read_patterns(replay, beatmap), replay.mod_rate,
-                                                        extra_presses(replay, beatmap)))
-    return replay.player_name, "added"
+        for i, ((path, _, player), read) in enumerate(zip(todo, read_replays([(p, o) for p, o, _ in todo]))):
+            progress(i, len(todo), path.stem if read is None else read.record["beatmap_title"])
+            if read is None:
+                stats[player]["errors"] += 1
+                continue
+            record = read.record
+            if is_osus_copy(path, songs, lazer):
+                record["osr_path"] = str(copy_replay(path, player, record["beatmap_title"], record["date"], record["replay_md5"]))
+            if player.lower() not in profiles:
+                profiles[player.lower()] = pm.create_profile(player)["display_name"]
+            ready.append((profiles[player.lower()], record))
+            summaries.append((record["replay_md5"], read.summary))
+            stats[player]["added"] += 1
+            if len(ready) >= SAVE_EVERY:
+                save()
+    finally:            # cancelled: what's been read isn't lost
+        save()
+    return stats
 
 
-def example_folders() -> list[Path]:
-    """The example players shipped with the app: one folder of replays each."""
-    return sorted(d for d in CORPUS.iterdir() if d.is_dir()) if CORPUS.is_dir() else []
+def build_data(profile: dict, progress: Callable[[int, int, str], None] = lambda d, t, s: None):
+    """Build and store a profile's playstyle and pattern data; None if none of its replays can be read."""
+    since = profile.get("since", "")
+    records = [r for r in profile.get("replays", []) if r.get("date", "") >= since]
+    items = playstyle_items(records)
+    if not items:
+        return None
+    stored, _ = save_playstyle_from(profile["display_name"], items, lambda i, n: progress(i, n, "Working out the playstyle…"),
+                                    {r["replay_md5"]: r.get("date", "") for r in records},
+                                    {r["replay_md5"]: r.get("beatmap_md5", "") for r in records})
+    return stored
+
+
+def open_folder(folder: Path) -> None:
+    """Show a folder in the system's file manager."""
+    if sys.platform == "win32":
+        os.startfile(folder)
+    else:
+        subprocess.Popen(["xdg-open", str(folder)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def portable(loaded: LoadedReplay) -> LoadedReplay:
     """The replay without its beatmap: playstyle from key presses only."""
     return LoadedReplay(loaded.path, loaded.replay, NullBeatmap(), analyze_portable(loaded.replay))
-
-
-def watch_folders(songs_folder: Path | None, lazer_folder: Path | None) -> list[Path]:
-    """osu! stable's Replays folder (next to Songs) and lazer's exports folder."""
-    folders = []
-    if songs_folder is not None:
-        folders.append(songs_folder.parent / "Replays")
-    lazer = lazer_folder or detect_lazer_folder()
-    if lazer is not None:
-        folders.append(lazer.parent / "exports")
-    return [f for f in folders if f.is_dir()]
-
-
-def new_replays(folders: list[Path], since: float, known: set[str]) -> tuple[list[tuple[Path, object]], float]:
-    """
-    osu!taiko replays (without their key presses) in the folders written after `since` (a file time) that no
-    profile has yet, oldest first, and the newest file time seen.
-    """
-    found, newest = [], since
-    for folder in folders:
-        if not folder.is_dir():
-            continue
-        for entry in os.scandir(folder):
-            if not entry.name.lower().endswith(".osr") or not entry.is_file():
-                continue
-            mtime = entry.stat().st_mtime
-            newest = max(newest, mtime)
-            if mtime <= since:
-                continue
-            try:
-                replay = read_osr_header(entry.path)
-            except Exception:   # a replay still being written, or not a replay
-                continue
-            if replay.mode == 1 and replay.replay_md5 not in known:
-                found.append((mtime, Path(entry.path), replay))
-    found.sort(key=lambda f: f[0])
-    return [(p, r) for _, p, r in found], newest
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +375,9 @@ class Dialog:
     def close(self):
         self.closed = True
 
+    def body_width(self, app) -> int:
+        return min(app.vs(self.width), app.display.get_width() - app.vs(40)) - app.vs(40)
+
     def body_height(self, app) -> int:
         return app.vs(40)
 
@@ -411,12 +439,16 @@ class MessageDialog(Dialog):
         super().__init__(title, buttons or [Button("OK", lambda: None, primary=True)])
         self.lines = [(t, TEXT_COL) if isinstance(t, str) else t for t in lines]
 
+    def _wrapped(self, app) -> list[tuple[str, tuple]]:
+        width = self.body_width(app)
+        return [(line, col) for text, col in self.lines for line in wrap(text, width, app.f_sm) or [""]]
+
     def body_height(self, app):
-        return len(self.lines) * app.vs(24)
+        return len(self._wrapped(app)) * app.line_h
 
     def draw_body(self, app, surf, rect):
-        for i, (text, col) in enumerate(self.lines):
-            app.text(surf, app.fit(text, rect.w, app.f_sm), rect.x, rect.y + i * app.vs(24), app.f_sm, col)
+        for i, (text, col) in enumerate(self._wrapped(app)):
+            app.text(surf, text, rect.x, rect.y + i * app.line_h, app.f_sm, col)
 
 
 class InputDialog(Dialog):
@@ -521,6 +553,81 @@ class ListDialog(Dialog):
             app.text(surf, app.fit(sub, rect.w * 0.36, app.f_xs), rect.right, row.centery, app.f_xs, DIM_TEXT,
                      "midright")
             self.rects.append((row, value))
+            y += app.vs(34)
+
+
+class PlayersDialog(Dialog):
+    """Which player are you? One or more of the names in osu!'s replays (docs/app.md §2)."""
+    ROWS = 8
+    LINES = [("These players are in the replays osu! keeps on this computer.", TEXT_COL), ("Changed your name? Tick the old one too.", DIM_TEXT)]
+
+    def __init__(self, found: list[tuple[str, int]], ticked: set[str], on_ok: Callable[[list[str]], None]):
+        super().__init__("Which player are you?", [Button("Cancel", lambda: None), Button("", self._ok, primary=True)])
+        self.found, self.on_ok = found, on_ok
+        self.ticked = {name for name, _ in found if name.lower() in ticked}
+        self.sel = self.scroll = 0
+        self.rects: list = []
+
+    def _ok(self):
+        self.on_ok([name for name, _ in self.found if name in self.ticked])
+
+    def _press(self, button: Button):
+        if not button.primary or self.ticked:
+            super()._press(button)
+
+    def _toggle(self, name: str):
+        self.ticked ^= {name}
+
+    def body_height(self, app):
+        return app.line_h * len(self._wrapped(app)) + app.vs(8) + min(len(self.found), self.ROWS) * app.vs(34)
+
+    def _wrapped(self, app) -> list[tuple[str, tuple]]:
+        return [(line, col) for text, col in self.LINES for line in wrap(text, self.body_width(app), app.f_sm)]
+
+    def handle_body(self, app, event):
+        if event.type == pygame.KEYDOWN and event.key in (pygame.K_UP, pygame.K_DOWN):
+            self.sel = max(0, min(len(self.found) - 1, self.sel + (1 if event.key == pygame.K_DOWN else -1)))
+            self.scroll = min(self.sel, max(self.scroll, self.sel - self.ROWS + 1))
+            return True
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+            self._toggle(self.found[self.sel][0])
+            return True
+        if event.type == pygame.MOUSEWHEEL:
+            self.scroll = max(0, min(max(0, len(self.found) - self.ROWS), self.scroll - event.y))
+            return True
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            for rect, i in self.rects:
+                if rect.collidepoint(event.pos):
+                    self.sel = i
+                    self._toggle(self.found[i][0])
+                    return True
+        return False
+
+    def draw_body(self, app, surf, rect):
+        n = sum(count for name, count in self.found if name in self.ticked)
+        self.buttons[-1].label = f"Get {n:,} replay{'s' if n != 1 else ''}" if self.ticked else "Tick your name"
+        y = rect.y
+        for line, col in self._wrapped(app):
+            app.text(surf, line, rect.x, y, app.f_sm, col)
+            y += app.line_h
+        y += app.vs(8)
+        self.rects = []
+        for i in range(self.scroll, min(len(self.found), self.scroll + self.ROWS)):
+            name, count = self.found[i]
+            row = pygame.Rect(rect.x - app.vs(6), y, rect.w + app.vs(12), app.vs(32))
+            if i == self.sel or row.collidepoint(app.mouse):
+                pygame.draw.rect(surf, HOVER_BG, row, border_radius=app.vs(5))
+            box = pygame.Rect(0, 0, app.vs(18), app.vs(18))
+            box.midleft = (rect.x + app.vs(4), row.centery)
+            on = name in self.ticked
+            pygame.draw.rect(surf, ACCENT if on else BG, box, border_radius=app.vs(4))
+            pygame.draw.rect(surf, ACCENT if on else LINE_COL, box, max(1, app.vs(2)), border_radius=app.vs(4))
+            if on:
+                pygame.draw.lines(surf, BG, False, [(box.x + box.w * 0.22, box.y + box.h * 0.5), (box.x + box.w * 0.42, box.y + box.h * 0.7),
+                                                    (box.x + box.w * 0.78, box.y + box.h * 0.3)], max(2, app.vs(3)))
+            app.text(surf, app.fit(name, rect.w * 0.6, app.f_sm), box.right + app.vs(12), row.centery, app.f_sm, TEXT_COL, "midleft")
+            app.text(surf, f"{count:,} replay{'s' if count != 1 else ''}", rect.right - app.vs(4), row.centery, app.f_sm, DIM_TEXT, "midright")
+            self.rects.append((row, i))
             y += app.vs(34)
 
 
@@ -798,18 +905,20 @@ class HomeScreen:
         app.text(surf, "Drop an osu!taiko replay (.osr) anywhere on this window, or:", cx, y, app.f_md, DIM_TEXT,
                  "midtop")
         y += app.vs(50)
-        bx = cx - app.vs(330)
-        for label, action in (("Open a replay…", app.open_replay_dialog),
-                              ("Add a folder of replays…", app.mass_add_dialog),
-                              ("New profile…", app.new_profile_dialog)):
-            img = app.f_md.render(label, True, TEXT_COL)
-            r = pygame.Rect(bx, y, max(app.vs(210), img.get_width() + app.vs(40)), img.get_height() + app.vs(22))
+        gap = app.vs(15)
+        buttons = [(app.f_md.render(label, True, BG if first else TEXT_COL), action, first) for label, action, first in (
+            ("Get my replays from osu!", app.get_replays, True), ("Open a replay…", app.open_replay_dialog, False),
+            ("Add a folder of replays…", app.mass_add_dialog, False))]
+        bx = cx - (sum(img.get_width() + app.vs(40) + gap for img, _, _ in buttons) - gap) // 2
+        for img, action, first in buttons:
+            r = pygame.Rect(bx, y, img.get_width() + app.vs(40), img.get_height() + app.vs(22))
             hover = r.collidepoint(app.mouse_in_content)
-            pygame.draw.rect(surf, HOVER_BG if hover else PANEL_BG, r, border_radius=app.vs(8))
+            fill = tuple(min(255, c + 25) for c in ACCENT) if first and hover else ACCENT if first else HOVER_BG if hover else PANEL_BG
+            pygame.draw.rect(surf, fill, r, border_radius=app.vs(8))
             pygame.draw.rect(surf, ACCENT, r, 1, border_radius=app.vs(8))
             surf.blit(img, img.get_rect(center=r.center))
             self.rects.append((r, action))
-            bx = r.right + app.vs(15)
+            bx = r.right + gap
         y += app.vs(90)
         profiles = app.pm.list_profiles()
         if profiles:
@@ -826,7 +935,7 @@ class HomeScreen:
                 self.rects.append((r, lambda p=p: app.show_profile(p)))
                 y += app.vs(38)
         else:
-            app.text(surf, "No profiles yet: open one of your replays and a profile is made for you.",
+            app.text(surf, "No profiles yet. Getting your replays makes yours.",
                      cx, y, app.f_sm, DIM_TEXT, "midtop")
 
 
@@ -845,13 +954,12 @@ class MenuItem:
 SEPARATOR = MenuItem("", None)
 
 
-def app_icon() -> pygame.Surface:
+def app_icon(size: int = 64) -> pygame.Surface:
     """A taiko drum: a red don face with a blue rim."""
-    icon = pygame.Surface((64, 64), pygame.SRCALPHA)
-    pygame.draw.circle(icon, (90, 160, 255), (32, 32), 31)
-    pygame.draw.circle(icon, (245, 245, 250), (32, 32), 25)
-    pygame.draw.circle(icon, (255, 75, 75), (32, 32), 21)
-    return icon
+    big = pygame.Surface((512, 512), pygame.SRCALPHA)
+    for col, r in (((90, 160, 255), 248), ((245, 245, 250), 200), ((255, 75, 75), 168)):
+        pygame.draw.circle(big, col, (256, 256), r)
+    return pygame.transform.smoothscale(big, (size, size))
 
 
 class App:
@@ -921,15 +1029,17 @@ class App:
                 MenuItem("Delete this profile…", self.delete_profile_dialog, "", lambda: self.profile is not None),
             ]),
             ("Tools", [
+                MenuItem("Get my replays from osu!…", self.get_replays, "Ctrl+G", lambda: not self.busy("Getting")),
                 MenuItem("Add a folder of replays…", self.mass_add_dialog, "Ctrl+I", lambda: not self.busy("Adding")),
+                MenuItem("Open the folder of my replays", lambda: open_folder(copies_folder()), "", lambda: copies_folder().is_dir()),
+                SEPARATOR,
                 MenuItem("Make a nightmare map…", self.nightmare_dialog, "", lambda: self.profile is not None),
-                MenuItem("Set up the example players again", self.build_peers, "",
-                         lambda: not self.busy("Setting up")),
                 SEPARATOR,
                 MenuItem("Beatmap folders (osu!stable / lazer)…", self.map_folders_dialog),
             ]),
             ("Help", [
                 MenuItem("Keyboard shortcuts", self.shortcuts_dialog, "F1"),
+                MenuItem("How to use the app (opens the website)", lambda: webbrowser.open(WEBSITE)),
                 MenuItem("About", self.about_dialog),
             ]),
         ]
@@ -974,6 +1084,11 @@ class App:
         while text and font.size(text + "…")[0] > width:
             text = text[:-1]
         return text + "…"
+
+    @property
+    def line_h(self) -> int:
+        """The height of a line in a message box."""
+        return max(self.vs(24), self.f_sm.get_linesize())
 
     def content_surface(self) -> pygame.Surface:
         w, h = self.display.get_size()
@@ -1291,8 +1406,27 @@ class App:
 
         self.run_job(Job("Nightmare map", prepare, pick))
 
+    def _ffmpeg_dialog(self, then: Callable[[], None], tell: Callable[[str], None]):
+        """Speeding a song up needs ffmpeg: on Windows the app gets it, once (docs/app.md §7)."""
+        tell("Not made: speeding a song up needs ffmpeg.")
+        if not ffmpeg.CAN_FETCH:
+            self.dialogs.append(MessageDialog("ffmpeg needed", [
+                "Speeding a song up needs ffmpeg, which isn't installed. Your system's package manager has it."]))
+            return
+        self.dialogs.append(MessageDialog("ffmpeg needed", [
+            "Speeding a song up needs ffmpeg, a free program for sound and video.",
+            f"The app can download it now ({ffmpeg.SIZE_MB} MB, only this once).", (f"From {ffmpeg.URL.rsplit('/', 1)[0]}", DIM_TEXT)], [
+            Button("Cancel", lambda: None),
+            Button("Download it", lambda: self.run_job(Job(
+                "Downloading ffmpeg", lambda job: ffmpeg.fetch(lambda d, t: job.progress(d, t, "Downloading ffmpeg (MB)…")),
+                lambda _: then())), primary=True)]))
+
     def make_nightmare(self, m: NightmareMap, tell: Callable[[str], None]):
         """Save a map and have osu! import it; tell says how that went."""
+        if m.backbone.rate != 1 and ffmpeg.find() is None:
+            self._ffmpeg_dialog(lambda: self.make_nightmare(m, tell), tell)
+            return
+
         def save(job: Job) -> str:
             with self._saving:                  # one at a time, as they may go in one .osz
                 folder = m.backbone.path.parent
@@ -1388,27 +1522,19 @@ class App:
 
     def _rebuild(self, profile: dict, quiet: bool = False):
         since = profile.get("since", "")
-        records = [r for r in profile.get("replays", []) if r.get("date", "") >= since]
-        items = playstyle_items(records)
-        if not items:
+        n = len(buildable_md5s(profile))
+        if not n:
             self.dialogs.append(MessageDialog("Nothing to rebuild from", [
                 "None of this profile's replay files were found."]))
             return
-
-        def work(job):
-            stored, _ = save_playstyle_from(profile["display_name"], items,
-                                            lambda i, n: job.progress(i, n, "Reading replays…"),
-                                            {r["replay_md5"]: r.get("date", "") for r in records},
-                                            {r["replay_md5"]: r.get("beatmap_md5", "") for r in records})
-            return stored
         since_text = f" since {since}" if since else ""
 
         def done(stored):
             self.toast(f"{profile['display_name']}: {playstyle_label(stored.profile)}", H300_COL)
             if isinstance(self.screen, ProfileViewer) and self.profile is profile:
                 self.show_profile(profile)
-        self.run_job(Job(f"Rebuilding {profile['display_name']}'s playstyle data ({len(items):,} replays"
-                         f"{since_text})", work, done), quiet=quiet)
+        self.run_job(Job(f"Rebuilding {profile['display_name']}'s playstyle data ({n:,} replays{since_text})",
+                         lambda job: build_data(profile, job.progress), done), quiet=quiet)
 
     # ── tools ──────────────────────────────────────────────────────────
 
@@ -1432,20 +1558,9 @@ class App:
                 Button("Cancel", lambda: None), Button("Beatmap folders…", self.map_folders_dialog, primary=True)]))
             return
 
-        def work(job):
-            stats = {}
-            pm, cache = ProfileManager(), SummaryCache()
-            index = BeatmapIndex().all(self.map_folders,
-                                       lambda d, t: job.progress(d, t, "Indexing your beatmaps…"))
-            for i, p in enumerate(paths):
-                job.progress(i, len(paths), p.name)
-                player, outcome = import_replay(p, self.map_folders, index, pm, cache)
-                stats.setdefault(player, {"added": 0, "skipped": 0, "errors": 0})[outcome] += 1
-            return stats
-
         def done(stats):
-            lines = [f"{player}:  {s['added']} added,  {s['skipped']} already there,  {s['errors']} without a map"
-                     for player, s in sorted(stats.items())]
+            lines = [f"{player}:  {s['added']} added,  {s['skipped']} already there,  {s['no map']} without a map"
+                     + (f",  {s['errors']} damaged or not taiko" if s["errors"] else "") for player, s in sorted(stats.items())]
             if summary:
                 self.dialogs.append(MessageDialog("Replays added", lines[:14] + (
                     [f"… and {len(lines) - 14} more players"] if len(lines) > 14 else [])))
@@ -1459,7 +1574,8 @@ class App:
                 if isinstance(self.screen, ProfileViewer):
                     self.show_profile(self.profile)
                 self._update_playstyle(self.profile)
-        self.run_job(Job(f"Adding {len(paths):,} replays", work, done))
+        self.run_job(Job(f"Adding {len(paths):,} replays",
+                         lambda job: import_replays(paths, self.songs_folder, self.lazer_folder, job.progress), done))
 
     def _update_playstyle(self, profile: dict):
         """Rebuild quietly when the profile's stored data has other replays than it now has (cheap with summaries)."""
@@ -1469,65 +1585,109 @@ class App:
         if buildable_md5s(profile) != built:
             self._rebuild(profile, quiet=True)
 
-    def build_peers(self, quiet: bool = False):
-        """
-        The example players: each folder of `player profile replays` becomes (or
-        adds to) a profile, then every profile's playstyle data is built from its
-        replays. They are who Patterns and Playstyle compare you with.
-        """
-        folders = example_folders()
-        if not folders:
-            if not quiet:
-                self.dialogs.append(MessageDialog("No example players", [
-                    f"Put one folder of replays per player in {CORPUS}."]))
+    # ── the replays osu! keeps (docs/app.md §2, §4) ────────────────────
+
+    def get_replays(self):
+        """Find the player's replays in osu!'s folders, add them to their profile, and build its data."""
+        if self.busy("Getting"):
             return
         if not self.map_folders:
-            if not quiet:
-                self.map_folders_dialog()
+            self.find_osu_dialog(self.get_replays)
             return
+        self.run_job(Job("Getting your replays", lambda job: kept_replays(
+            self.songs_folder, self.lazer_folder, lambda d, t: job.progress(d, t, "Looking through osu!'s files…")),
+            self._pick_player))
+
+    def _pick_player(self, kept: list[KeptReplay]):
+        found = players(kept)
+        if not found:
+            self.dialogs.append(MessageDialog("No replays found", [
+                "osu! keeps a replay of every taiko score you set, but there are none in " +
+                " or ".join(str(f) for f in self.map_folders) + ".",
+                ("Is that the osu! you play on? Tools → Beatmap folders… changes it.", DIM_TEXT)]))
+            return
+        mine = {a.lower() for a in self.profile["aliases"]} if self.profile is not None else set()
+        ticked = mine or {n.lower() for n in signed_in(self.songs_folder, self.lazer_folder)}
+        if not ticked & {name.lower() for name, _ in found}:
+            ticked = {found[0][0].lower()}
+        self.dialogs.append(PlayersDialog(found, ticked, lambda names: self._get_replays_of(names, kept)))
+
+    def _get_replays_of(self, names: list[str], kept: list[KeptReplay]):
+        paths = [r.path for r in kept if r.player.lower() in {n.lower() for n in names}]
+        known = self.pm.usernames()
+        signed = [s.lower() for s in signed_in(self.songs_folder, self.lazer_folder)]
+        main = next((n for n in names if n.lower() in known),
+                    next((n for n in names if n.lower() in signed), names[0]))
+        new = main.lower() not in known
+        profile = self.pm.create_profile(main) if new else self.pm.find_profile(main, with_replays=False)
+        for name in names:
+            if name.lower() not in known:
+                self.pm.add_alias(profile, name)
 
         def work(job):
-            pm, cache = ProfileManager(), SummaryCache()
-            index = BeatmapIndex().all(self.map_folders,
-                                       lambda d, t: job.progress(d, t, "Indexing your beatmaps…"))
-            paths = [p for f in folders for p in sorted(f.glob("*.osr"))]
-            players = set()
-            for i, p in enumerate(paths):
-                job.progress(i, len(paths), f"Reading {p.parent.name}…")
-                player, outcome = import_replay(p, self.map_folders, index, pm, cache)
-                if outcome != "errors":
-                    players.add(player)
-            built = []
-            for i, player in enumerate(sorted(players)):
-                job.progress(i, len(players), f"Building {player}…")
-                profile = pm.find_profile(player)
-                recs = [r for r in profile["replays"] if r.get("date", "") >= profile.get("since", "")]
-                save_playstyle_from(profile["display_name"], playstyle_items(recs),
-                                    dates={r["replay_md5"]: r.get("date", "") for r in recs},
-                                    maps={r["replay_md5"]: r.get("beatmap_md5", "") for r in recs})
-                built.append(profile["display_name"])
-            return built
+            stats = import_replays(paths, self.songs_folder, self.lazer_folder, job.progress)
+            build_data(ProfileManager().find_profile(main), job.progress)
+            return sum(stats.values(), Counter())
 
-        def done(built):
-            cfg.set("examples_built", "1")
-            if quiet:
-                self.toast(f"{len(built)} example players ready to compare with", H300_COL)
+        def done(total):
+            n = total["added"]
+            lines = [f"{n:,} replay{'s' if n != 1 else ''} added." if n else "No new replays: you have them all." if total["skipped"]
+                     else "None of them could be added."]
+            if total["no map"]:
+                lines.append(f"{total['no map']:,} were left out, because their maps aren't in your beatmaps any more.")
+            if total["errors"]:
+                lines.append(f"{total['errors']:,} were damaged.")
+            fresh = self.pm.find_profile(main)
+            if new and not fresh["replays"]:
+                self.pm.delete_profile(fresh)
             else:
-                self.dialogs.append(MessageDialog("Example players", [
-                    f"Built {len(built)} players: {', '.join(built)}." if built else
-                    "None of their maps are in your Songs folder, so no example player could be built."]))
-            if isinstance(self.screen, (ProfileViewer, HomeScreen)):
-                if self.profile is not None:
-                    self.show_profile(self.profile)
-                else:
-                    self.show_home()
-        self.run_job(Job("Setting up the example players", work, done), quiet=quiet)
+                self.show_profile(fresh)
+                if n:
+                    lines.append(("New plays show up at the top right while the app is open.", DIM_TEXT))
+            self.dialogs.append(MessageDialog(f"{main}'s replays", lines))
+        self.run_job(Job("Getting your replays", work, done))
 
-    def _first_launch_examples(self):
-        """The first time a Songs folder is known, the example players are set up in the background."""
-        if not cfg.get("examples_built") and self.map_folders and example_folders() \
-                and not self.busy("Setting up"):
-            self.build_peers(quiet=True)
+    def welcome_dialog(self):
+        """The first launch (docs/app.md §2)."""
+        found = [f"Found osu!{name}:  {folder}" for name, folder in
+                 (("stable", self.songs_folder), ("lazer", self.lazer_folder)) if folder in self.map_folders]
+        kddk = ("Made for KDDK players: which hand hit a note is read from the keys.", DIM_TEXT)
+        later = Button("Later", lambda: None)
+        if found:
+            self.dialogs.append(MessageDialog("Welcome", [
+                "Your osu!taiko replays show how you play: timing, hands, weak spots, and why you miss.", "", *found, "",
+                "osu! keeps a replay of every score you set. The app can get yours now and make your profile from them.", "", kddk],
+                [later, Button("Get my replays", self.get_replays, primary=True)]))
+        else:
+            self.dialogs.append(MessageDialog("Welcome", [
+                "Your osu!taiko replays show how you play: timing, hands, weak spots, and why you miss.", "",
+                "osu! wasn't found in its usual places. Where is it?", "", kddk],
+                [later, Button("Find osu!…", lambda: self.find_osu_dialog(self.get_replays), primary=True)]))
+
+    def find_osu_dialog(self, then: Callable[[], None] = lambda: None):
+        """osu!'s folder, stable or lazer; then goes on with what needed it."""
+        def use(path: str):
+            if self._use_folder(Path(path).expanduser() if path else None):
+                then()
+        self.dialogs.append(InputDialog(
+            "Find osu!", "osu!'s folder. In osu!: Settings → Open osu! folder.", use, browse_kind="folder", ok_label="Use it"))
+
+    def _use_folder(self, folder: Path | None, want: str | None = None) -> bool:
+        """Set the beatmap folder that this one belongs to (want: only this osu!'s); says so if there is none."""
+        found = recognise(folder) if folder is not None and folder.is_dir() else None
+        if found is None or want not in (None, found[0]):
+            self.dialogs.append(MessageDialog("That isn't osu!'s folder" if want is None else f"That isn't osu!{want}'s folder", [
+                f"There's no osu!{want or ''} in {folder}." if folder is not None else "No folder was given.",
+                ("stable: the folder with osu!.exe and Songs. lazer: the one with client.realm and files.", DIM_TEXT)]))
+            return False
+        which, path = found
+        if which == "lazer":
+            self.lazer_folder = path
+        else:
+            self.songs_folder = path
+        cfg.set("lazer_folder" if which == "lazer" else "songs_folder", str(path))
+        self.toast(f"osu!{which} found", H300_COL)
+        return True
 
     def map_folders_dialog(self):
         """Where the beatmaps are: osu!stable's Songs folder, lazer's files folder, or both."""
@@ -1535,7 +1695,8 @@ class App:
             if folder is not None:
                 return f"{name}:  {folder}"
             return f"{name}:  not set" + (f"  (found {detected})" if detected else "")
-        stable_found, lazer_found = detect_songs_folder(), detect_lazer_folder()
+        stable, lazer_found = find_stable(), find_lazer()
+        stable_found = stable.songs if stable is not None else None
         self.dialogs.append(MessageDialog("Beatmap folders", [
             "Replays are shown with their maps, looked up in these folders (both can be set).",
             row("osu!stable Songs", self.songs_folder, stable_found),
@@ -1550,30 +1711,16 @@ class App:
         lazer = which == "lazer"
 
         def set_folder(path):
-            if not path:                                    # empty: stop using it
-                p = None
+            if path:
+                self._use_folder(Path(path).expanduser(), which)
+            elif lazer:                                     # empty: stop using it
+                self.lazer_folder = None
+                cfg.set("lazer_folder", "")
             else:
-                p = Path(path).expanduser()
-                if not p.is_dir():
-                    self.dialogs.append(MessageDialog("Folder not found", [str(p)]))
-                    return
-                if lazer != is_lazer_folder(p):
-                    self.dialogs.append(MessageDialog("That doesn't look right", [
-                        f"{p} doesn't look like {'lazer’s files folder' if lazer else 'a stable Songs folder'}.",
-                        ("lazer: the 'files' folder in lazer's data folder. stable: 'Songs' in the osu! folder.",
-                         DIM_TEXT)]))
-                    return
-            if lazer:
-                self.lazer_folder = p
-            else:
-                self.songs_folder = p
-            cfg.set("lazer_folder" if lazer else "songs_folder", str(p) if p else "")
-            self.toast("Beatmap folders saved", H300_COL)
-            self._first_launch_examples()
+                self.songs_folder = None
+                cfg.set("songs_folder", "")
         self.dialogs.append(InputDialog(
-            "osu!lazer files folder" if lazer else "osu!stable Songs folder",
-            ("lazer's 'files' folder (in lazer's data folder; Settings → Open osu! folder)" if lazer
-             else "Your osu! Songs folder (osu! → Options → Open osu! folder → Songs)") + ". Empty: don't use it.",
+            f"osu!{which}'s folder", f"In osu!{which}: Settings → Open osu! folder. Empty: don't use it.",
             set_folder, value=str(value or ""), browse_kind="folder", ok_label="Save"))
 
     def shortcuts_dialog(self):
@@ -1581,7 +1728,7 @@ class App:
             ("Anywhere", GOLD),
             "Ctrl+O open a replay  ·  Ctrl+F find a replay of this profile  ·  Ctrl+N check for new replays",
             "Ctrl+P switch profile",
-            "Ctrl+I add a folder of replays  ·  Ctrl+Q quit  ·  F1 this list",
+            "Ctrl+G get my replays from osu!  ·  Ctrl+I add a folder of replays  ·  Ctrl+Q quit  ·  F1 this list",
             ("Replay", GOLD),
             "Space play/pause  ·  ← → seek 5 s (Shift: 30 s)  ·  Home/End start/end  ·  , . speed  ·  [ ] note scroll",
             "L loop: start, end, off  ·  I Issues tab  ·  D Deep tab  ·  ↑↓ Enter (Deep and Pattern tabs) pick one and go there  ·  P this player's profile  ·  Esc back  ·  Q quit",
@@ -1593,14 +1740,15 @@ class App:
 
     def about_dialog(self):
         self.dialogs.append(MessageDialog("Taiko Replay Analyzer", [
+            f"Version {VERSION}",
             "Watch and analyze osu!taiko replays: timing, hands, playstyle and weak patterns.",
-            (f"Profiles: {PROFILE_DIR}", DIM_TEXT),
+            (f"Your data: {data_dir()}", DIM_TEXT),
             (f"Beatmaps: {' and '.join(str(f) for f in self.map_folders) or 'no folder set'}", DIM_TEXT)]))
 
     # ── new replays in the osu! folders ────────────────────────────────
 
     def watch_folders(self) -> list[Path]:
-        return watch_folders(self.songs_folder, self.lazer_folder)
+        return saved_folders(self.songs_folder, self.lazer_folder)
 
     def check_new_replays(self, wait: bool = False, manual: bool = False):
         """
@@ -1623,8 +1771,10 @@ class App:
         self._watch_manual = manual
 
         def look():
-            found, newest = new_replays(folders, since, ProfileManager().replay_md5s())
-            self._watch_result = (found, newest)
+            pm = ProfileManager()
+            # Not before there's a checkpoint: Tools → Get my replays is for the old ones
+            kept = new_in_store(self.songs_folder, self.lazer_folder, since) if since else []
+            self._watch_result = new_replays(folders, since, pm.replay_md5s(), kept, pm.usernames())
         self._watch_result = None
         self._watching = threading.Thread(target=look, daemon=True)
         self._watching.start()
@@ -1696,7 +1846,7 @@ class App:
         ctrl = event.mod & pygame.KMOD_CTRL
         keys = {pygame.K_o: self.open_replay_dialog, pygame.K_f: self.recent_replays_dialog,
                 pygame.K_n: lambda: self.check_new_replays(manual=True),
-                pygame.K_p: self.switch_profile_dialog, pygame.K_i: self.mass_add_dialog, pygame.K_q: self.quit}
+                pygame.K_p: self.switch_profile_dialog, pygame.K_i: self.mass_add_dialog, pygame.K_g: self.get_replays, pygame.K_q: self.quit}
         if ctrl and event.key in keys:
             keys[event.key]()
             return True
@@ -2006,13 +2156,8 @@ class App:
             self.open_path(replay, at_ms=at_ms)
         if mass_add:
             self.mass_add_dialog()
-        self._first_launch_examples()
-        if not self.map_folders:
-            self.dialogs.append(MessageDialog("Welcome", [
-                "Tell the app where your osu! beatmaps are (osu!stable's Songs folder, lazer's files folder, or both),",
-                "so replays can be shown with their maps.",
-                ("Tools → Beatmap folders… changes it later.", DIM_TEXT)], [
-                Button("Later", lambda: None), Button("Beatmap folders…", self.map_folders_dialog, primary=True)]))
+        if not replay and not mass_add and not self.pm.list_profiles():
+            self.welcome_dialog()
         while self.running:
             dt = self.clock.tick(FPS) / 1000.0
             events = pygame.event.get()

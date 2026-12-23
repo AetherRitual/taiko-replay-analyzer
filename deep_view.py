@@ -10,6 +10,7 @@ from hands import HandCounts
 from osr_parser import KEY_K1, KEY_M1
 from osu_parser import NOTE_DON
 from presses import OFF_TIME, WRONG
+from ui_common import wrap
 
 PANEL_BG  = (22,  24,  36)
 SEP_COL   = (40,  44,  65)
@@ -33,18 +34,6 @@ CAUSE_COLS = {
 BUTTONS = (("jump", "Jump there  [Enter]"), ("play", "► Play from there"), ("loop", "↔ Loop this part"),
            ("practice", "+ Practice diff"))
 PAGES = 2   # rows before the moments: the summary and the hands
-
-
-def wrap(text: str, width: int, font) -> list[str]:
-    lines, line = [], ""
-    for word in text.split():
-        longer = f"{line} {word}" if line else word
-        if line and font.size(longer)[0] > width:
-            lines.append(line)
-            line = word
-        else:
-            line = longer
-    return lines + [line] if line else lines
 
 
 # The profile's Deep tab (profile_deep.py) draws with these too: v is either viewer

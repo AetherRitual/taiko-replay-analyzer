@@ -20,8 +20,9 @@ import sys
 from pathlib import Path
 
 import config as cfg
-from app import load_replay, new_replays, watch_folders
-from osu_parser import detect_lazer_folder, detect_songs_folder
+from app import load_replay
+from osu_install import find_lazer, find_stable
+from osu_replays import new_replays, saved_folders
 from pattern_stats import describe, find_pattern_weakness
 from practice import can_practice, import_into_osu, write_practice_diff
 from problems import find_weak_zones
@@ -35,8 +36,9 @@ PATTERN_LIMIT = 8      # weak patterns shown
 
 def _folders() -> tuple[Path | None, Path | None]:
     """The stable Songs folder and lazer's files folder, as the app finds them."""
-    return (cfg.get_songs_folder() or detect_songs_folder(),
-            cfg.get_lazer_folder() or detect_lazer_folder())
+    stable = find_stable()
+    return (cfg.get_songs_folder() or (stable.songs if stable is not None else None),
+            cfg.get_lazer_folder() or find_lazer())
 
 
 def _map_folders() -> list[Path]:
@@ -76,7 +78,7 @@ def recent(profile_name: str, limit: int = RECENT_LIMIT) -> dict:
     names = {n.lower() for n in [profile["display_name"], *profile.get("aliases", [])]}
 
     # Replays in the osu! folders that no profile has yet: just played, not added
-    found, _ = new_replays(watch_folders(*_folders()), 0.0, pm.replay_md5s())
+    found, _ = new_replays(saved_folders(*_folders()), 0.0, pm.replay_md5s())
     inbox = [{
         "osr": str(p), "md5": r.replay_md5, "date": _date(r.timestamp),
         "title": _title_from_file(p, r.player_name), "mods": r.mod_string,

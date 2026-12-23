@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import config as cfg
+import profile
 from analyzer import HIT_100, HIT_300, HIT_MISS, analyze
 from classifier import ALT_CURVE_BIN_MS, build_profile, label, main_style
 from osr_parser import parse_osr
@@ -24,6 +25,8 @@ from problems import compare_to_peers, find_alt_breaks, find_off_style, find_wea
 from pattern_stats import PATTERN_SNAPS, Breakdown, build_pattern_stats, find_pattern_weakness
 
 pytestmark = pytest.mark.corpus
+
+SHIPPED_CODE = profile.examples_code()        # read before the tests' own empty data folder is set up
 
 CORPUS = Path(__file__).parent.parent / "player profile replays"
 
@@ -105,6 +108,11 @@ def judged(md5_index):
                 ours = tuple(sum(r.result == k for r in res) for k in (HIT_300, HIT_100, HIT_MISS))
                 out.append(((replay.n300, replay.n100, replay.nmiss), ours))
     return out
+
+
+def test_the_shipped_players_are_made_with_this_code():
+    # docs/app.md §5: after a change to the analysis, python examples.py
+    assert SHIPPED_CODE == profile.CODE_VERSION
 
 
 def test_judging_reproduces_the_games_counts(judged):
