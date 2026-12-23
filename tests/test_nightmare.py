@@ -364,7 +364,7 @@ def test_saving_a_sped_up_map_packs_its_song(song):
 # ---------------------------------------------------------------------------
 
 def test_backbone_is_the_busiest_taiko_difficulty_not_made_here(song):
-    add = lambda version, times, mode=1: (song / f"x [{version}].osu").write_bytes(_chart(times, mode, version).encode())
+    add = lambda version, times, mode=1: (song / f"x [{version.replace(':', '')}].osu").write_bytes(_chart(times, mode, version).encode())
     add("Kantan", range(0, 38400, 600))
     add("Insane", range(0, 38400, 75), mode=0)
     add("Nightmare Speed 90%", range(0, 38400, 75))
