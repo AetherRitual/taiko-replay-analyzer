@@ -18,8 +18,10 @@ import main
 import osu_parser
 from explain import explain
 import profile as store
-from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, ProgressDialog
+from app import App, HomeScreen, InputDialog, Job, ListDialog, MessageDialog, NightmareDialog, ProgressDialog
 from compare_view import CompareScreen
+from nightmare import KINDS
+from pattern_reader import read_patterns
 from profile_viewer import SEARCH_TAB, ProfileViewer
 from viewer import DEEP_TAB, Viewer
 
@@ -121,6 +123,148 @@ def test_an_issue_becomes_a_practice_diff(app):
     with zipfile.ZipFile(made) as z:
         assert "practice 1:00-1:05" in z.read(z.namelist()[0]).decode("utf-8")
     assert app.dialogs[-1].title == "Practice diff ready"
+
+
+def _profile_with_patterns(app, fixture_replay, fixture_beatmap):
+    """The fixture player's profile with stored pattern data, and a Songs folder with the map in a folder of its own."""
+    folder = app.songs_folder / "1 BlackY - Eden"
+    folder.mkdir()
+    shutil.move(app.songs_folder / "map.osu", folder / "map.osu")
+    store.save_playstyle(fixture_replay.player_name, [(read_patterns(fixture_replay, fixture_beatmap), 1.0, "a")])
+    app.pm.create_profile(fixture_replay.player_name)
+    app.show_profile(app.pm.find_profile(fixture_replay.player_name))
+    app.frame(0.01)
+    return folder
+
+
+def _written(app, dialog, timeout=60.0):
+    end = time.time() + timeout
+    while not dialog.job.finished and time.time() < end:
+        app.frame(0.01)
+        time.sleep(0.01)
+    app.frame(0.01)
+    assert dialog.job.finished
+
+
+def test_a_nightmare_map_from_the_profile_screen(app, fixture_replay, fixture_beatmap):
+    folder = _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    _click(app, app.screen._nightmare_rect.move(0, app.bar_h))
+    _settle(app)
+    songs = app.dialogs[-1]
+    assert isinstance(songs, ListDialog)
+    assert (store.PROFILE_DIR.parent / "measures.gz").exists()      # read once, then kept
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    d = app.dialogs[-1]
+    assert isinstance(d, NightmareDialog) and d.song.folder == folder
+    _written(app, d)
+    assert d.job.error is None and set(d.maps) == {(k, 0, i) for k in KINDS if k != "speed" for i in range(3)}
+    _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "gaps")))
+    _key(app, pygame.K_RIGHT)
+    app.frame(0.01)
+    assert (d.kind, d.level) == ("gaps", 2)
+    d.kind = "snaps"
+    assert d._about()[1][0].startswith("Odd snaps: ")          # what the snaps are, not streams
+    d.kind = "gaps"
+    chosen = d.chosen
+    _click(app, _button(d, "Make it").rect)
+    app.frame(0.01)
+    assert app.dialogs[-1] is d and ("gaps", 0, 2) not in d.maps          # still open, for the next one
+    other = d.maps["tech", 0, 2]
+    _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "tech")))
+    _click(app, _button(d, "Make it").rect)
+    end = time.time() + 60
+    while (app.jobs or not d.job.finished or len(d.maps) < 3 * (len(KINDS) - 1)) and time.time() < end:      # another version of both gets written
+        app.frame(0.01)
+        time.sleep(0.01)
+    assert d.status.startswith(f"[{other.name}] is made.")
+    names = {m.name for m in d.maps.values()}
+    assert not names & {chosen.name, other.name} and chosen.name != other.name
+    with zipfile.ZipFile(folder.with_name(folder.name + ".osz")) as z:
+        texts = [z.read(n).decode("utf-8") for n in z.namelist()]
+    assert len(texts) == 2 and all(any(f"Version:{m.name}\r\n" in t.replace("\r\n", "\n").replace("\n", "\r\n") for t in texts) for m in (chosen, other))
+
+
+def test_the_dialog_speeds_songs_up(app, fixture_replay, fixture_beatmap, monkeypatch):
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    saved = []
+    monkeypatch.setattr(app, "make_nightmare", lambda m, tell: saved.append(m))
+    app.nightmare_dialog()
+    _settle(app)
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    d = app.dialogs[-1]
+    _written(app, d)
+    assert d.kind == "speed" and d.chosen.backbone.rate > 1
+    for _ in range(2):                                                  # the second time it's there already
+        _click(app, _button(d, "Make it").rect)
+        app.frame(0.01)
+    assert saved == [d.chosen] and "already has" in d.status
+    _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("kind", "gaps")))
+    app.frame(0.01)
+    _click(app, next(rect for rect, name, value in d.rects if (name, value) == ("tempo", 2)))
+    app.frame(0.01)
+    _written(app, d)
+    assert {(k, 2, i) for k in ("stamina", "tech", "gaps", "everything") for i in range(3)} < set(d.maps)
+    assert d.chosen.backbone.rate > 1 and " BPM)" in d.chosen.name
+
+
+def test_closing_the_dialog_stops_the_writing(app, fixture_replay, fixture_beatmap):
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    app.nightmare_dialog()
+    _settle(app)
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    d = app.dialogs[-1]
+    _key(app, pygame.K_ESCAPE)
+    end = time.time() + 20
+    while not d.job.finished and time.time() < end:
+        time.sleep(0.01)
+    assert d.job.finished and d.job.error is None and len(d.maps) < 12
+
+
+def test_the_song_list_is_kept_until_there_are_new_maps(app, fixture_replay, fixture_beatmap, monkeypatch):
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    read = []
+    monkeypatch.setattr("app.list_songs", lambda *a: read.append(1) or [])
+    for _ in range(2):
+        app.nightmare_dialog()
+        _settle(app)
+        app.dialogs.clear()
+    assert len(read) == 1
+    (app.songs_folder / "2 New").mkdir()
+    app.nightmare_dialog()
+    _settle(app)
+    assert len(read) == 2
+
+
+def test_nightmare_maps_wait_for_the_map_and_say_why_one_cant_be_made(app, fixture_replay, fixture_beatmap, monkeypatch):
+    folder = _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    (folder / "map.osu").write_text("osu file format v14\n\n[Metadata]\nTitle:Empty\nArtist:Nobody\n")
+    app.nightmare_dialog()
+    _settle(app)
+    _key(app, pygame.K_RETURN)
+    app.frame(0.01)
+    d = app.dialogs[-1]
+    _written(app, d)
+    assert "empty, damaged" in d._about()[0][0]
+    _key(app, pygame.K_RETURN)                          # nothing to make: stays open
+    app.frame(0.01)
+    assert app.dialogs[-1] is d
+    _click(app, _button(d, "Other song").rect)
+    app.frame(0.01)
+    assert isinstance(app.dialogs[-1], ListDialog)
+
+
+def test_nightmare_maps_need_pattern_data_and_songs(app, fixture_replay, fixture_beatmap):
+    app.pm.create_profile("Nobody")
+    app.show_profile(app.pm.find_profile("Nobody"))
+    app.nightmare_dialog()
+    assert "pattern data" in app.dialogs.pop().lines[0][0]
+    _profile_with_patterns(app, fixture_replay, fixture_beatmap)
+    app.songs_folder = None
+    app.nightmare_dialog()
+    assert "Songs folder" in app.dialogs.pop().lines[0][0]
 
 
 def test_a_replay_opened_at_an_issue_shows_that_issue(app, monkeypatch):

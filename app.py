@@ -28,12 +28,15 @@ from classifier import label as playstyle_label
 from compare_view import CompareScreen
 from explain import OTHER_PLAYS, DeepAnalysis, explain
 from mass_add import BeatmapIndex, is_lazer_folder
+from mapping import Library, build_library
+from nightmare import (KINDS, LEVELS, OFF, TESTS, Mapper, NightmareMap, Song, Weakness, backbones, list_songs, main_bpm, save_map, song_levels,
+                       speed_tests, star_levels, test_rates, usual_stars)
 from osr_header import read_osr_header
 from osr_parser import parse_osr
 from osu_parser import NullBeatmap, detect_lazer_folder, detect_songs_folder, parse_osu
 from pattern_reader import extra_presses, read_patterns
-from pattern_stats import replay_patterns
-from practice import CONTEXT_S, can_practice, import_into_osu, write_practice_diff
+from pattern_stats import Breakdown, replay_patterns
+from practice import CONTEXT_S, TOOL_TAG, can_practice, import_into_osu, wait_for_import, write_practice_diff
 from problems import replay_playstyle
 from profile import (PROFILE_DIR, ProfileManager, ReplaySummary, SummaryCache, buildable_md5s, load_playstyles,
                      playstyle_for, playstyle_items, save_playstyle_from)
@@ -558,6 +561,213 @@ class ProgressDialog(Dialog):
             surf.set_clip(clip)
 
 
+class NightmareDialog(Dialog):
+    """
+    The kind and stars of a song's nightmare map (docs/nightmare-maps.md §11), with what each would be like.
+    It stays open after making one, so that more can be made from what's already written.
+    """
+    width = 860
+    ROW, BOX = 34, 64
+    DIFFS = 4                                               # that fit in the row of difficulties to speed up
+
+    def __init__(self, song: Song, weak: Weakness, library: Callable[[], Library], stars: list[float],
+                 on_make: Callable[[NightmareMap, Callable[[str], None]], None],
+                 on_other_song: Callable[[], None]):
+        super().__init__("Nightmare map", [Button("Close", lambda: None), Button("Other song…", on_other_song),
+                                           Button("Make it", self._make, primary=True)])
+        self.song, self.weak, self.library, self.usual, self.on_make = song, weak, library, stars, on_make
+        self.bpm = 0.0                                      # the song's, once it's read
+        self.mappers: list[Mapper] = []                     # for each of the speeds it can have
+        self.tests: list[list[NightmareMap]] = []           # of each difficulty to test their speed on
+        self.tempo = self.diff = 0                          # the one chosen of each
+        self.kind, self.level = next(iter(KINDS)), 1
+        self.maps: dict[tuple[str, int, int], NightmareMap] = {}       # by kind, speed and level, as they get written
+        self.made: set[tuple[str, int, int]] = set()        # those saved already: another version is written, last
+        self.status = ""                                    # what became of the last one saved
+        self.rects: list = []                               # (rect, "kind" | "level", value)
+        self.job = Job("Writing", self._write).start()
+
+    def _write(self, job: Job):
+        """Every kind at every level, on the job's thread; the one being looked at first, then its kind's others."""
+        if not self.mappers:
+            options = backbones(self.song.folder)
+            if not options:
+                raise ValueError("None of this song's difficulties can be used: they're empty, damaged or sped up.")
+            self.bpm = main_bpm(options[0])
+            tests, start = speed_tests(options, self.weak, self.usual)
+            first = max(0, min(start - 1, len(tests) - self.DIFFS))
+            self.tests, self.diff = tests[first:first + self.DIFFS], start - first
+            normal = Mapper(options, self.weak, self.library(), self._check)
+            self.mappers = [normal, *(normal.at(rate) for rate in test_rates(15000 / self.bpm, self.weak))] if self.bpm else [normal]
+        while todo := self._missing():
+            self._check()
+            key = min(todo, key=lambda x: (x in self.made, x != (self.kind, self.tempo, self.level), x[0] != self.kind))
+            kind, tempo, level = key
+            m = self.maps[key] = self.mappers[tempo].make(kind, self._stars(tempo)[level])
+            if m.name in self.mappers[tempo].taken:         # one of that name was saved just now
+                self.maps.pop(key, None)
+
+    def _check(self):
+        """Stops the writing when the dialog has closed: what runs on would slow down the next one."""
+        if self.closed:
+            raise Cancelled
+
+    def _missing(self) -> list[tuple[str, int, int]]:
+        """What's still to write at the song speed chosen; the speed tests don't need writing."""
+        tempo = self.tempo
+        return [(k, tempo, i) for k in KINDS if k != "speed" for i in range(len(LEVELS)) if (k, tempo, i) not in self.maps]
+
+    def _stars(self, tempo: int) -> list[float]:
+        """The stars wanted at each level with the song at that speed."""
+        return song_levels(self.usual, self._bpm(tempo)) if self.mappers else self.usual
+
+    def _bpm(self, tempo: int) -> float:
+        return self.bpm * self.mappers[tempo].options[0].rate
+
+    def _map(self, level: int) -> NightmareMap | None:
+        if self.kind == "speed":
+            return self.tests[self.diff][level] if self.tests else None
+        return self.maps.get((self.kind, self.tempo, level))
+
+    @property
+    def chosen(self) -> NightmareMap | None:
+        return self._map(self.level)
+
+    def _make(self):
+        m = self.chosen
+        if m is None:
+            return
+        taken = self.mappers[0].taken                       # the same set for every speed
+        if m.name in taken:                                 # a speed test: there's only one of each
+            self.status = f"The song already has [{m.name}]."
+            return
+        if self.kind != "speed":
+            self.made.add((self.kind, self.tempo, self.level))
+        taken.add(m.name)
+        for key in [k for k, x in list(self.maps.items()) if x.name == m.name]:      # two levels can give maps of one name
+            self.maps.pop(key, None)
+        self.status = f"Saving [{m.name}]…"
+        self.on_make(m, self._tell)
+
+    def _tell(self, status: str):
+        self.status = status
+
+    def _press(self, button: Button):
+        if not button.primary:
+            super()._press(button)
+        else:
+            button.action()
+
+    def handle_body(self, app, event):
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            for rect, name, value in self.rects:
+                if rect.collidepoint(event.pos):
+                    setattr(self, name, value)
+                    return True
+        elif event.type == pygame.KEYDOWN and event.key in (pygame.K_UP, pygame.K_DOWN):
+            kinds = list(KINDS)
+            self.kind = kinds[(kinds.index(self.kind) + (1 if event.key == pygame.K_DOWN else -1)) % len(kinds)]
+            return True
+        elif event.type == pygame.KEYDOWN and event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+            self.level = max(0, min(len(LEVELS) - 1, self.level + (1 if event.key == pygame.K_RIGHT else -1)))
+            return True
+        return False
+
+    def body_height(self, app):
+        return app.vs(34 + len(KINDS) * self.ROW + 12 + self.ROW + 8 + self.BOX + 14) + 5 * app.f_sm.get_linesize()
+
+    def draw_body(self, app, surf, rect):
+        if self.job.finished and self.job.error is None and self._missing():       # one was saved after the last was written
+            self.job = Job("Writing", self._write).start()
+        self.rects = []
+        bpm = f"  ·  {self.bpm:.0f} BPM" if self.bpm else ""
+        app.text(surf, app.fit(self.song.title, rect.w - app.f_sm.size(bpm)[0], app.f_sm) + bpm, rect.x, rect.y, app.f_sm, GOLD)
+        y = rect.y + app.vs(34)
+        name_w = max(app.f_sm.size(k.name)[0] for k in KINDS.values()) + app.vs(24)
+        for key, kind in KINDS.items():
+            row = pygame.Rect(rect.x, y, rect.w, app.vs(self.ROW - 4))
+            self._option(app, surf, row, key == self.kind)
+            app.text(surf, kind.name, row.x + app.vs(12), row.centery, app.f_sm, TEXT_COL, "midleft")
+            app.text(surf, app.fit(kind.text, row.w - name_w - app.vs(24), app.f_sm), row.x + app.vs(12) + name_w, row.centery,
+                     app.f_sm, DIM_TEXT, "midleft")
+            self.rects.append((row, "kind", key))
+            y += app.vs(self.ROW)
+        y += app.vs(12)
+        gap = app.vs(10)
+        test = self.kind == "speed"
+        app.text(surf, "Difficulty" if test else "Song speed", rect.x + app.vs(12), y + app.vs(self.ROW - 4) // 2, app.f_sm, DIM_TEXT, "midleft")
+        x = rect.x + app.vs(12) + app.f_sm.size("Song speed")[0] + app.vs(16)
+        choices = ([t[0].backbone.beatmap.version for t in self.tests] if test else
+                   ["Normal", *(f"{self._bpm(i):.0f} BPM" for i in range(1, len(self.mappers)))])
+        w = (rect.right - x - gap * (self.DIFFS - 1)) // self.DIFFS
+        for i, name in enumerate(choices):
+            chip = pygame.Rect(x + i * (w + gap), y, w, app.vs(self.ROW - 4))
+            self._option(app, surf, chip, i == (self.diff if test else self.tempo))
+            app.text(surf, app.fit(name, w - app.vs(12), app.f_sm), chip.centerx, chip.centery, app.f_sm, TEXT_COL, "center")
+            self.rects.append((chip, "diff" if test else "tempo", i))
+        y += app.vs(self.ROW + 8)
+        stars = self._stars(self.tempo)
+        w = (rect.w - gap * (len(LEVELS) - 1)) // len(LEVELS)
+        for i, (name, _) in enumerate(TESTS if test else LEVELS):
+            box = pygame.Rect(rect.x + i * (w + gap), y, w, app.vs(self.BOX))
+            self._option(app, surf, box, i == self.level)
+            app.text(surf, name, box.centerx, box.y + box.h * 0.3, app.f_sm, TEXT_COL, "center")
+            m = self._map(i)
+            off = m is not None and not test and abs(m.stars - stars[i]) > OFF
+            if test:
+                text = f"{m.backbone.rate:.2f}x  ·  {m.stars:.1f} stars" if m is not None else "…" if not self.mappers else "–"
+            elif m is None:
+                text = "made, writing another…" if (self.kind, self.tempo, i) in self.made else f"{stars[i]:.1f} stars…"
+            else:
+                text = f"{m.stars:.1f} stars" + (f" ({stars[i]:.1f} wanted)" if off else "")
+            app.text(surf, text, box.centerx, box.y + box.h * 0.7, app.f_sm, DIM_TEXT if m is None or off else GOLD, "center")
+            self.rects.append((box, "level", i))
+        y += app.vs(self.BOX + 14)
+        for text, col in self._about():
+            app.text(surf, app.fit(text, rect.w, app.f_sm), rect.x, y, app.f_sm, col)
+            y += app.f_sm.get_linesize()
+        if self.status:
+            app.text(surf, app.fit(self.status, rect.w, app.f_sm), rect.x, rect.bottom, app.f_sm, GOLD, "bottomleft")
+
+    @staticmethod
+    def _option(app, surf, rect, on: bool):
+        fill = HOVER_BG if on or rect.collidepoint(app.mouse) else PANEL_BG
+        pygame.draw.rect(surf, fill, rect, border_radius=app.vs(6))
+        pygame.draw.rect(surf, ACCENT if on else LINE_COL, rect, 1, border_radius=app.vs(6))
+
+    def _about(self) -> list[tuple[str, tuple]]:
+        m = self.chosen
+        if self.job.error is not None:
+            return [(str(self.job.error), MISS_COL)]
+        if m is None and self.kind == "speed":
+            return [("None of this song's difficulties has the streams to test your speed on." if self.mappers else "Reading the song…", DIM_TEXT)]
+        if m is None:
+            return [("Another version comes after the kinds and levels that aren't written yet…"
+                     if (self.kind, self.tempo, self.level) in self.made else
+                     "Writing it…" if self.kind == "snaps" else "Writing it from your weak spots…", DIM_TEXT)]
+        original = len(m.backbone.beatmap.hit_objects)
+        speeds = "  ·  ".join(f"1/{s} at {gap:.0f} ms (1/4 at {15000 / gap:.0f} BPM) {share:.0%}"
+                              for s, gap, share in m.stream_speeds[:3] if share >= 0.05)
+        if self.kind == "speed":
+            return [(f"{len(m.notes):,} notes  ·  longest stream {m.longest_stream:,}  ·  the song at {m.backbone.rate:.2f}x, pitch kept", TEXT_COL),
+                    (f"Streams: {speeds}", TEXT_COL),
+                    (f"The fastest you've really played long streams is about {15000 / self.weak.limit:.0f} BPM.", DIM_TEXT)]
+        lines = [(f"{len(m.notes):,} notes, built on [{m.backbone.beatmap.version}] ({original:,})  ·  "
+                  f"longest stream {m.longest_stream:,}", TEXT_COL),
+                 (f"Odd snaps: {m.snap_mix[0]:.0%} of the gaps in patterns  ·  " + "  ·  ".join(f"{s} {x:.0%}" for s, x in m.snap_mix[1][:3])
+                  + f"  ·  and 1/3 {m.snap_mix[2]:.0%}"
+                  if self.kind == "snaps" else f"Streams: {speeds}" if speeds else "No streams", TEXT_COL),
+                 ("Weak spots: " + "  ·  ".join(f"{k} {n:,} (was {was:,})" for k, n, was in m.drills) if m.drills else
+                  "No more weak spots than the original", TEXT_COL)]
+        wanted = self._stars(self.tempo)[self.level]
+        if m.stars < wanted - OFF:
+            lines.append(("It can't get harder without breaking the song's rhythm. A faster song can.", DIM_TEXT))
+        elif m.stars > wanted + OFF:
+            lines.append(("It can't get easier: this song has no easier difficulty to build on"
+                          + (" at this speed." if self.tempo else "."), DIM_TEXT))
+        return lines
+
+
 # ---------------------------------------------------------------------------
 # The start page
 # ---------------------------------------------------------------------------
@@ -664,6 +874,10 @@ class App:
         self.inbox: list[tuple[Path, object]] = []   # new replays found in the osu! folders, not added yet
         self.inbox_rect = None
         self._inbox_newest = 0.0                     # file time of the newest replay looked at
+        self._library: Library | None = None     # how real maps are written; read when first needed
+        self._library_lock = threading.Lock()
+        self._nightmare_songs: tuple | None = None       # the songs to choose from and star levels, with what they're for
+        self._saving = threading.Lock()
         self._watching = None                        # the folder check running, if any
         self._open_at: float | None = None           # open the next replay at this issue / time
         self._open_deep = False                      # …in its Deep tab
@@ -708,6 +922,7 @@ class App:
             ]),
             ("Tools", [
                 MenuItem("Add a folder of replays…", self.mass_add_dialog, "Ctrl+I", lambda: not self.busy("Adding")),
+                MenuItem("Make a nightmare map…", self.nightmare_dialog, "", lambda: self.profile is not None),
                 MenuItem("Set up the example players again", self.build_peers, "",
                          lambda: not self.busy("Setting up")),
                 SEPARATOR,
@@ -789,6 +1004,7 @@ class App:
         pv.on_rebuild = self.rebuild_playstyle
         pv.on_remove = self.remove_replay_dialog
         pv.on_compare = self.compare_dialog
+        pv.on_nightmare = self.nightmare_dialog
         self.screen = pv
         cfg.set("last_profile", self.profile["display_name"])
         pygame.display.set_caption(f"Taiko Replay Analyzer — {self.profile['display_name']}")
@@ -1014,11 +1230,81 @@ class App:
         lines = [f"[{diff.version}]  ·  {diff.notes} notes",
                  "osu! is adding it now and goes to the map." if importing else
                  "osu! adds it the next time you open song select.",
-                 ("Search \"practice\" in song select to list all of them.", DIM_TEXT)]
+                 (f"Search \"{TOOL_TAG}\" in song select to list everything made here.", DIM_TEXT)]
         if loaded.replay.mod_rate != 1.0:
             speed = "DT" if loaded.replay.mod_rate > 1 else "HT"
             lines.append((f"Play it with {speed}: the part and its {CONTEXT_S:g} s of context are timed for that speed.", GOLD))
         self.dialogs.append(MessageDialog("Practice diff ready", lines))
+
+    def nightmare_dialog(self):
+        """Pick a song and a kind, and get a difficulty made of this player's weak spots (docs/nightmare-maps.md)."""
+        own, peers = playstyle_for(self.profile["display_name"])
+        stats = own.patterns if own is not None else None
+        if stats is None or not any(b == Breakdown.SNAPPED for b, _ in stats.cells):
+            self.dialogs.append(MessageDialog("Nightmare map", [
+                "This needs the profile's pattern data. Build it first with B on the Patterns tab."]))
+            return
+        if self.songs_folder is None or not self.songs_folder.is_dir():
+            self.dialogs.append(MessageDialog("Nightmare map", [
+                "Nightmare maps are made from songs in osu!stable's Songs folder.",
+                ("Tools → Beatmap folders… sets it.", DIM_TEXT)]))
+            return
+        weak = Weakness(own.profile, stats, {n: p.patterns for n, p in peers.items() if p.patterns is not None})
+        replays = self.profile.get("replays", [])
+        stored = self.pm.db_path.parent.parent / "measures.gz"
+        name = self.profile["display_name"]
+
+        def prepare(job: Job) -> tuple[list[Song], list[float]]:
+            with self._library_lock:
+                if self._library is None and not Library.is_stored(stored):
+                    job.text = "Once only: learning how real maps are written, from your Songs folder"
+                    self._library = build_library(self.songs_folder, job.progress)
+                    self._library.save(stored)
+            key = name, len(replays), frozenset(e.name for e in os.scandir(self.songs_folder) if e.is_dir())
+            if self._nightmare_songs is None or self._nightmare_songs[0] != key:      # new maps or plays
+                self._nightmare_songs = key, (list_songs(self.songs_folder, replays, job.progress),
+                                              star_levels(usual_stars(replays, job.progress)))
+            return self._nightmare_songs[1]
+
+        def library() -> Library:
+            with self._library_lock:
+                if self._library is None:
+                    self._library = Library.load(stored)
+                    if self._library is None:
+                        raise ValueError(f"Couldn't read {stored}. Deleting it makes the app learn again how maps are written.")
+                return self._library
+
+        def read_library():
+            try:
+                library()
+            except ValueError:
+                pass                                        # the song's dialog says so, when it needs it
+
+        def pick(found: tuple[list[Song], list[float]]):
+            songs, stars = found
+            if self._library is None:                       # read while a song is picked: the list doesn't need it
+                threading.Thread(target=read_library, daemon=True).start()
+            items = [(s.title, f"{s.creator}  ·  played {s.plays:,}×" if s.plays else s.creator, s) for s in songs]
+            choose = lambda song: self.dialogs.append(
+                NightmareDialog(song, weak, library, stars, self.make_nightmare, lambda: pick(found)))
+            self.dialogs.append(ListDialog("Nightmare map: pick a song", items, choose, "No song like that in your Songs folder."))
+
+        self.run_job(Job("Nightmare map", prepare, pick))
+
+    def make_nightmare(self, m: NightmareMap, tell: Callable[[str], None]):
+        """Save a map and have osu! import it; tell says how that went."""
+        def save(job: Job) -> str:
+            with self._saving:                  # one at a time, as they may go in one .osz
+                folder = m.backbone.path.parent
+                wait_for_import(folder.with_name(folder.name + ".osz"))
+                try:
+                    importing = import_into_osu(save_map(m).path)
+                except (OSError, zipfile.BadZipFile) as e:
+                    return f"Couldn't save [{m.name}]: {e}"
+            return f"[{m.name}] is made. " + ("osu! is adding it now and goes to the map." if importing else
+                                              "osu! adds it the next time you open song select.")
+
+        self.run_job(Job("Saving the nightmare map", save, tell, cancellable=False), quiet=True)
 
     def remove_current_replay(self):
         rec = self._current_record()

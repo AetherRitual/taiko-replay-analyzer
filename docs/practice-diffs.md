@@ -22,7 +22,7 @@ A practice diff is the original `.osu` file with only these changes:
 2. **Break periods** (`[Events]`): only those fully inside the window.
 3. **`Version`:** the original's, plus ` (practice m:ss-m:ss)` with the problem part's start and end (` (practice m:ss)` when both fall in the same second).
 4. **`BeatmapID`:** 0, so osu! treats it as a local, unsubmitted difficulty.
-5. **`Tags`:** `practice` is added, so all practice diffs can be found by searching "practice" in song select.
+5. **`Tags`:** `practice` and `taiko-replay-analyzer` are added (since 2026-12-20; the second is on everything this app makes, nightmare maps too, and on nothing else). Searching either in song select finds them.
 
 Everything else stays byte for byte: audio file, timing points (all of them, including those before the window), SV, kiai, colours, storyboard. The song plays from its start; osu! offers Skip up to shortly before the first note.
 

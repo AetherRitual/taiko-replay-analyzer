@@ -7,7 +7,8 @@ import pytest
 
 import practice
 from osu_parser import parse_osu
-from practice import (CONTEXT_S, can_practice, cut_practice, import_into_osu, practice_version,
+from practice import (CONTEXT_S, TOOL_TAG, can_practice, cut_practice, import_into_osu, practice_version,
+                      wait_for_import,
                       practice_window, write_practice_diff)
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -77,14 +78,14 @@ def test_metadata_gets_the_new_version_no_id_and_the_practice_tag():
     text, _ = cut_practice(SMALL, 0, 100000, "Oni (practice 0:30-0:50)")
     assert _lines(text, "Metadata") == [
         "Title:Song", "Artist:Someone", "Creator:Mapper", "Version:Oni (practice 0:30-0:50)",
-        "Tags:fast jazz practice", "BeatmapID:0", "BeatmapSetID:45"]
+        f"Tags:fast jazz practice {TOOL_TAG}", "BeatmapID:0", "BeatmapSetID:45"]
 
 
 def test_practice_tag_is_added_once_and_added_when_there_are_no_tags():
     again, _ = cut_practice(cut_practice(SMALL, 0, 100000, "v")[0], 0, 100000, "v")
-    assert "Tags:fast jazz practice" in _lines(again, "Metadata")
+    assert f"Tags:fast jazz practice {TOOL_TAG}" in _lines(again, "Metadata")
     no_tags = SMALL.replace("Tags:fast jazz\r\n", "")
-    assert "Tags:practice" in _lines(cut_practice(no_tags, 0, 100000, "v")[0], "Metadata")
+    assert f"Tags:practice {TOOL_TAG}" in _lines(cut_practice(no_tags, 0, 100000, "v")[0], "Metadata")
 
 
 def test_everything_else_is_unchanged_including_line_endings():
@@ -177,3 +178,20 @@ def test_only_a_running_osu_is_asked_to_import(monkeypatch, tmp_path):
 ])
 def test_only_stable_maps_can_get_practice_diffs(name, ok):
     assert can_practice(Path("/songs") / name) is ok
+
+
+def test_the_next_one_waits_until_osu_has_taken_the_last(tmp_path, monkeypatch):
+    archive = tmp_path / "a.osz"
+    archive.write_bytes(b"")
+    looks = []
+
+    def running():
+        looks.append(1)
+        if len(looks) == 3:
+            archive.unlink()         # imported
+        return True
+
+    wait_for_import(archive)         # osu! isn't running: no waiting
+    monkeypatch.setattr(practice, "_osu_running", running)
+    wait_for_import(archive)
+    assert not archive.exists() and len(looks) == 3

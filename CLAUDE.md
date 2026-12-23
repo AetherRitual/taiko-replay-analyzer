@@ -21,7 +21,8 @@ The fundamentals are done; the tool is now tailored to the author's own practice
 1. **Practice diffs** (`docs/practice-diffs.md`): one button turns a problem part (±15 s of context) into a new difficulty in the map's folder. Done in v1.
 2. **Workspace 15 desk** (v1 done 2026-12-04): the app lives on Hyprland workspace 15 (Super+AltGr+5), like the author's Quickshell desks on 9 and 11–14 (`~/.config/quickshell/dashboard`, `widgets/Desk.qml`). A desk shows the analysis from a JSON CLI in this repo, and the pygame viewer opens on workspace 15 over it to watch replays.
 3. **Why it went wrong** (`docs/deep-analysis.md`, v1 done 2026-12-18): the viewer's Deep tab explains each mistake by likely cause, with advice, and compares the two hands; the profile's Deep tab adds it up over all plays and lists the places they keep missing. The author's main question is whether their other hand is weaker.
-4. **Problem/pattern profile → map scan:** find a player's likely problem parts in a map they haven't played, and make practice diffs from them.
+4. **Nightmare maps** (`docs/nightmare-maps.md`, v2 done 2026-12-20): from the profile screen, pick a song and a kind (stamina, tech, gaps, everything) and get a new difficulty written from the player's weak spots, at a chosen star rating taken from their own last plays. v1 made up its own patterns and didn't play well; v2 puts together measures real mappers wrote (a study of the author's whole Songs folder, spec §5); its tech maps follow whole passages of real tech maps (§7). The speed kind is the song itself sped up to the player's limit, and the others can be written for the sped-up song too (§14; needs ffmpeg). Odd snaps (§15) is a tech map with 1/12, 1/16, 3/16, 1/5… groups set in where the mappers of the hardest tech maps put them (from the author's examples, 2026-12-21). Scroll speed changes as a mapper's do (§16, 2026-12-21).
+5. **Problem/pattern profile → map scan:** find a player's likely problem parts in a map they haven't played, and make practice diffs from them.
 
 Still true:
 - **Not restructuring the file layout.** Modules stay flat in the repo root.
@@ -51,6 +52,14 @@ profile_deep.py      # the profile's Deep tab
 pattern_view.py      # the viewer's Pattern Analysis tab, and what it shares with the profile's
 profile_patterns.py  # the profile's Patterns tab
 practice.py          # practice diffs — docs/practice-diffs.md
+mapping.py           # how mappers write: every measure of the Songs folder's hard maps — docs/nightmare-maps.md §5
+stars.py             # osu!'s star rating for taiko — docs/nightmare-maps.md §9
+scroll.py            # scroll speed: changes kept out of patterns, and made as mappers do — docs/nightmare-maps.md §10, §16
+passages.py          # tech maps: passages of real ones, woven to fit a song — docs/nightmare-maps.md §7
+speedup.py           # a chart and its song at a higher speed (ffmpeg) — docs/nightmare-maps.md §14
+snaps.py             # odd snaps: tech with odd groups set in as hard tech mappers do — docs/nightmare-maps.md §15
+nightmare.py         # nightmare maps: a song's difficulty written from weak spots — docs/nightmare-maps.md
+                     #   (its Weakness class predicts a player's accuracy on any chart)
 desk.py              # JSON for the workspace-15 Quickshell desk (~/.config/quickshell/dashboard/replay/)
 profile.py           # profiles (SQLite), stored playstyle data, per-replay summary cache
                      #   (note: shadows stdlib `profile`)

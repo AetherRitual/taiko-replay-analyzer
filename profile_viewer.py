@@ -266,6 +266,8 @@ class ProfileViewer:
         self.window_closed = False   # the window was closed: exit, don't go back to a replay
         self.on_rebuild = None       # set by an app to run [B] rebuilds itself
         self.on_remove = None        # set by an app: Delete on a replay row asks to remove it
+        self.on_nightmare = None     # set by an app: the header's button makes a nightmare map
+        self._nightmare_rect = None
         self.on_compare = None       # set by an app: a map's "compare" link compares two of its plays
         self._compare_rects: list = []   # (rect, the map's replays) of the compare links drawn
         self._rebuild_rect = None    # the build status, clickable when there's something to rebuild
@@ -545,6 +547,9 @@ class ProfileViewer:
 
     def _handle_click(self, pos, button):
         if button == 1:
+            if self._nightmare_rect is not None and self._nightmare_rect.collidepoint(pos):
+                self.on_nightmare()
+                return
             if (self._rebuild_rect is not None and self._rebuild_rect.collidepoint(pos)
                     and self._active_tab in _STORED_TABS):
                 self.on_rebuild()
@@ -629,8 +634,17 @@ class ProfileViewer:
         self._txt(surf, badge,
                   self.vs(22) + self.f_lg.size(name)[0] + self.vs(14),
                   hdr_h // 2, self.f_sm, DIM_TEXT, anchor="midleft")
-        self._txt(surf, "[Tab] next tab   [Ctrl+F] search   [F1] all keys",
-                  w - self.vs(16), hdr_h // 2, self.f_sm, DIM_TEXT, anchor="midright")
+        hints = self._txt(surf, "[Tab] next tab   [Ctrl+F] search   [F1] all keys",
+                          w - self.vs(16), hdr_h // 2, self.f_sm, DIM_TEXT, anchor="midright")
+        self._nightmare_rect = None
+        if self.on_nightmare is not None:
+            img = self.f_sm.render("+ Nightmare map", True, TEXT_COL)
+            r = pygame.Rect(0, 0, img.get_width() + self.vs(24), img.get_height() + self.vs(12))
+            r.midright = (hints.left - self.vs(20), hdr_h // 2)
+            pygame.draw.rect(surf, (40, 46, 72) if self._under_mouse(r) else BG, r, border_radius=self.vs(6))
+            pygame.draw.rect(surf, ACCENT, r, 1, border_radius=self.vs(6))
+            surf.blit(img, img.get_rect(center=r.center))
+            self._nightmare_rect = r
 
         # Tabs, across the full width
         tab_h = self.vs(TAB_H)
